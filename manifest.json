@@ -1,0 +1,19 @@
+{
+  "name": "词忆 · LexiMem — 大学英语科学背单词",
+  "short_name": "词忆背词",
+  "description": "基于 FSRS-5 间隔重复与认知科学的大学英语背单词 PWA，支持手动上传 TXT/CSV/Excel/Word/PDF 词表，离线可用，深度适配手机端。",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F7F7F5",
+  "theme_color": "#1E3A6E",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
