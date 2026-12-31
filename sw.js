@@ -1,5 +1,5 @@
 /* 词忆 · LexiMem Offline Service Worker (Network-First for App Shell) */
-const CACHE_NAME = 'leximem-v1.0.0';
+const CACHE_NAME = 'leximem-v1.1.0';
 const APP_SHELL = [
   './',
   './index.html',

@@ -1,5 +1,5 @@
 /* ============================================================================
-   词忆 · LexiMem — 主应用控制器与视图层
+   词忆 · LexiMem — 主应用控制器与视图层（v1.1 优化版）
    依赖：VT.util, VT.FSRS, VT.db, VT.parser, VT.Session, VT.quiz, VT.tts, VT_SAMPLE
    ============================================================================ */
 (function () {
@@ -20,8 +20,13 @@
     accent: 'us',
     speechRate: 0.9,
     autoSpeak: true,
+    autoAdvance: true,
+    soundEffects: true,
+    examDate: '',
+    examName: '',
     theme: 'paper',
     activeDeckId: 'all',
+    activeUnit: '',
     types: { flip: true, ec: true, ce: true, listen: true, spell: true, dictation: true, cloze: true },
   };
 
@@ -43,6 +48,45 @@
     { id: '_fb8', word: 'anticipate', pos: 'v.', meaning: '预期；预料' },
   ];
 
+  /* ---------------- 零依赖 Web Audio 柔和反馈音效 ---------------- */
+  const sfx = {
+    ctx: null,
+    play(kind) {
+      if (!app.settings.soundEffects) return;
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (!this.ctx) this.ctx = new AC();
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+        const now = this.ctx.currentTime;
+        const tone = (freq, start, dur, vol, type) => {
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = type || 'sine';
+          osc.frequency.setValueAtTime(freq, now + start);
+          gain.gain.setValueAtTime(0.0001, now + start);
+          gain.gain.exponentialRampToValueAtTime(vol, now + start + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now + start);
+          osc.stop(now + start + dur + 0.02);
+        };
+        if (kind === 'ok') {
+          tone(523.25, 0, 0.11, 0.055);
+          tone(659.25, 0.07, 0.14, 0.055);
+        } else if (kind === 'wrong') {
+          tone(220, 0, 0.12, 0.05, 'triangle');
+          tone(185, 0.08, 0.15, 0.045, 'triangle');
+        } else if (kind === 'done') {
+          tone(523.25, 0, 0.12, 0.05);
+          tone(659.25, 0.09, 0.12, 0.05);
+          tone(783.99, 0.18, 0.22, 0.06);
+        }
+      } catch (e) { /* 忽略音频上下文限制 */ }
+    },
+  };
+
   const app = {
     decks: new Map(),
     cards: new Map(),
@@ -55,8 +99,8 @@
     session: null,
     sessionTitle: '',
     studyUI: null,
+    _autoTimer: null,
 
-    // 词库浏览筛选状态
     browse: {
       deckId: 'all',
       unit: '',
@@ -65,21 +109,20 @@
       limit: 60,
     },
 
-    // 导入向导状态
     imp: {
-      mode: 'file', // 'file' | 'paste'
+      mode: 'file',
       pasteText: '',
-      sourceName: '',
       entries: [],
       skipped: [],
       dup: 0,
       autofilled: 0,
-      deckMode: 'new', // 'new' | 'append'
+      deckMode: 'new',
       deckName: '',
       targetDeckId: '',
       detectUnits: true,
       autoFill: true,
       skipExisting: true,
+      filter: 'all', // 'all' | 'missing' | 'autofilled'
       busy: false,
       busyText: '',
       previewLimit: 80,
@@ -106,6 +149,7 @@
         }
         if (this.settings.activeDeckId !== 'all' && !this.decks.has(this.settings.activeDeckId)) {
           this.settings.activeDeckId = 'all';
+          this.settings.activeUnit = '';
         }
         this.browse.deckId = this.settings.activeDeckId;
         this.applyTheme(this.settings.theme, false);
@@ -205,9 +249,7 @@
     },
 
     setTab(tab) {
-      if (this.session) {
-        this.exitStudy();
-      }
+      if (this.session) this.exitStudy();
       this.tab = tab;
       document.body.classList.remove('in-study');
       U.$$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + tab));
@@ -230,6 +272,21 @@
         b.addEventListener('click', () => this.setTab(b.dataset.tab));
       });
       document.addEventListener('keydown', (e) => this.onKeyDown(e));
+      document.addEventListener('paste', (e) => this.onGlobalPaste(e));
+    },
+
+    onGlobalPaste(e) {
+      if (this.session || this.tab !== 'import') return;
+      if (U.$('#modal-root .modal-wrap')) return;
+      const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea') return;
+      const text = e.clipboardData && e.clipboardData.getData('text/plain');
+      if (text && text.trim()) {
+        e.preventDefault();
+        this.imp.mode = 'paste';
+        this.imp.pasteText = text;
+        this.handleImportPaste();
+      }
     },
 
     render() {
@@ -241,12 +298,19 @@
       else if (this.tab === 'stats') this.renderStats();
     },
 
-    /* ---------------- 统计与筛选辅助 ---------------- */
-    cardsInScope(deckId) {
+    /* ---------------- 统计与范围辅助 ---------------- */
+    sampleCount() {
+      return String(window.VT_SAMPLE || '').split(/\r?\n/).filter((l) => l.trim()).length || 30;
+    },
+
+    cardsInScope(deckId, unitFilter) {
       const id = deckId != null ? deckId : this.settings.activeDeckId;
+      const u = unitFilter !== undefined ? unitFilter : '';
       const arr = [];
       for (const c of this.cards.values()) {
-        if (id === 'all' || c.deckId === id) arr.push(c);
+        if (id !== 'all' && c.deckId !== id) continue;
+        if (u && c.unit !== u) continue;
+        arr.push(c);
       }
       return arr;
     },
@@ -270,17 +334,20 @@
       return s;
     },
 
-    computeTodayPlan(deckId) {
+    computeTodayPlan(deckId, unitFilter) {
       const today = this.today();
-      const scope = this.cardsInScope(deckId).filter((c) => !c.suspended);
+      const useUnit = unitFilter !== undefined ? unitFilter : (deckId == null ? this.settings.activeUnit : '');
+      const scope = this.cardsInScope(deckId, useUnit).filter((c) => !c.suspended);
       const learning = [];
       const reviews = [];
       const news = [];
+      let tomorrowDue = 0;
       for (const c of scope) {
         if (c.state === 'learning' || c.state === 'relearning') {
           if (c.dueDay == null || c.dueDay <= today) learning.push(c);
         } else if (c.state === 'review') {
           if (c.dueDay != null && c.dueDay <= today) reviews.push(c);
+          else if (c.dueDay === today + 1) tomorrowDue++;
         } else {
           news.push(c);
         }
@@ -293,6 +360,10 @@
       const plannedNew = news.slice(0, remNewQuota);
       const plannedReviews = reviews.slice(0, Math.max(10, this.settings.dailyReview || 200));
 
+      // 估算所需时间（分钟）：复习约 10 秒/词，巩固约 18 秒/词，新词约 35 秒/词
+      const estSec = plannedReviews.length * 10 + learning.length * 18 + plannedNew.length * 35;
+      const estMin = estSec > 0 ? Math.max(1, Math.round(estSec / 60)) : 0;
+
       return {
         totalScope: scope.length,
         learning,
@@ -300,8 +371,25 @@
         allDueReviews: reviews.length,
         newQueue: plannedNew,
         allNewCount: news.length,
+        tomorrowDue,
+        estMin,
         todayLog: tlog,
       };
+    },
+
+    examStatus(unlearnedCount) {
+      if (!this.settings.examDate) return null;
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(this.settings.examDate);
+      if (!m) return null;
+      const targetTs = Date.UTC(+m[1], +m[2] - 1, +m[3]);
+      const todayDay = this.today();
+      const targetDay = Math.floor(targetTs / 86400000);
+      const daysLeft = targetDay - todayDay;
+      if (daysLeft < 0) return null;
+      // 考前预留 2 天纯复习缓冲
+      const learnDays = Math.max(1, daysLeft - 2);
+      const recDaily = unlearnedCount > 0 ? Math.min(200, Math.ceil(unlearnedCount / learnDays)) : 0;
+      return { daysLeft, recDaily, name: this.settings.examName || '目标考试' };
     },
 
     createCardObj(deckId, e, orderOffset) {
@@ -337,11 +425,13 @@
       const parsed = VT.parser.parseText(window.VT_SAMPLE || '', { ext: 'txt' });
       const { entries } = VT.parser.dedupe(parsed.entries);
       if (!entries.length) return;
-      const deck = { id: U.uid(), name: '大学英语核心示例词表 (30词)', createdAt: Date.now() };
-      const cards = entries.map((e, i) => this.createCardObj(deck.id, Object.assign({ unit: i < 15 ? 'Unit 1' : 'Unit 2' }, e), i));
+      const deck = { id: U.uid(), name: `大学英语核心示例词表 (${entries.length}词)`, createdAt: Date.now() };
+      const half = Math.ceil(entries.length / 2);
+      const cards = entries.map((e, i) => this.createCardObj(deck.id, Object.assign({}, e, { unit: e.unit || (i < half ? 'Unit 1' : 'Unit 2') }), i));
       this.decks.set(deck.id, deck);
       cards.forEach((c) => this.cards.set(c.id, c));
       this.settings.activeDeckId = deck.id;
+      this.settings.activeUnit = '';
       this.browse.deckId = deck.id;
       await Promise.all([VT.db.put('decks', deck), VT.db.putMany('cards', cards), this.saveSettings()]);
       U.toast('已载入示例词表（' + cards.length + ' 词），立即开始体验科学背词！', 'ok');
@@ -353,6 +443,7 @@
        ======================================================================== */
     renderToday() {
       const root = U.$('#view-today');
+      const scnt = this.sampleCount();
       if (!this.cards.size) {
         root.innerHTML = `
           <div class="card empty-state">
@@ -364,7 +455,7 @@
             </p>
             <div class="empty-actions">
               <button type="button" class="btn primary lg" id="go-import-btn">上传我的大学英语词表</button>
-              <button type="button" class="btn soft lg" id="load-sample-btn">先加载 30 个示例词体验</button>
+              <button type="button" class="btn soft lg" id="load-sample-btn">加载大学英语示例词表（${scnt}词）</button>
             </div>
           </div>
           <div class="card">
@@ -385,37 +476,90 @@
         return;
       }
 
+      const decks = Array.from(this.decks.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      const activeDeck = this.settings.activeDeckId === 'all' ? null : this.decks.get(this.settings.activeDeckId);
+      const deckCardsAll = this.cardsInScope(this.settings.activeDeckId, '').filter((c) => !c.suspended);
+      const deckUnits = Array.from(new Set(deckCardsAll.map((c) => c.unit).filter(Boolean)));
+      if (this.settings.activeUnit && !deckUnits.includes(this.settings.activeUnit)) {
+        this.settings.activeUnit = '';
+      }
+
       const plan = this.computeTodayPlan();
       const streak = this.getStreak();
       const today = this.today();
-      const decks = Array.from(this.decks.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      const activeDeck = this.settings.activeDeckId === 'all' ? null : this.decks.get(this.settings.activeDeckId);
       const totalTodayTask = plan.learning.length + plan.reviews.length + plan.newQueue.length;
       const doneToday = (plan.todayLog.newCount || 0) + (plan.todayLog.reviews || 0);
       const goalTotal = Math.max(1, doneToday + totalTodayTask);
       const pct = Math.min(100, Math.round((doneToday / goalTotal) * 100));
-      const leeches = this.cardsInScope().filter((c) => !c.suspended && (c.leech || (c.lapses || 0) >= 2));
+      const leeches = this.cardsInScope(this.settings.activeDeckId, this.settings.activeUnit).filter((c) => !c.suspended && (c.leech || (c.lapses || 0) >= 2));
+      const exam = this.examStatus(plan.allNewCount);
+
+      // 圆形进度环参数
+      const r = 26;
+      const circ = 2 * Math.PI * r;
+      const offset = circ * (1 - pct / 100);
 
       const deckChipsHtml =
         `<button type="button" class="chip ${this.settings.activeDeckId === 'all' ? 'active' : ''}" data-deck="all">全部词书 <span class="chip-dot">${this.cards.size}</span></button>` +
         decks
           .map((d) => {
-            const p = this.computeTodayPlan(d.id);
+            const p = this.computeTodayPlan(d.id, '');
             const due = p.learning.length + p.reviews.length;
             return `<button type="button" class="chip ${this.settings.activeDeckId === d.id ? 'active' : ''}" data-deck="${U.esc(d.id)}">${U.esc(d.name)} <span class="chip-dot">${due > 0 ? due + '待复' : p.totalScope}</span></button>`;
           })
           .join('');
 
+      const unitChipsHtml =
+        deckUnits.length > 0
+          ? `<div class="chip-scroll" style="margin-bottom:12px" id="today-unit-chips">
+               <button type="button" class="chip ${!this.settings.activeUnit ? 'active' : ''}" data-unit="">全部单元</button>
+               ${deckUnits
+                 .map((u) => {
+                   const cnt = deckCardsAll.filter((c) => c.unit === u).length;
+                   return `<button type="button" class="chip ${this.settings.activeUnit === u ? 'active' : ''}" data-unit="${U.esc(u)}">${U.esc(u)} <span class="chip-dot">${cnt}</span></button>`;
+                 })
+                 .join('')}
+             </div>`
+          : '';
+
+      const examBarHtml = exam
+        ? `<div class="exam-bar">
+             <span>距 <strong>${U.esc(exam.name)}</strong> 还有 <strong>${exam.daysLeft}</strong> 天 · 剩余未学 ${plan.allNewCount} 词${exam.recDaily ? `，建议每日新学 <strong>${exam.recDaily}</strong> 词` : '（已全部覆盖！）'}</span>
+             <div style="display:flex;gap:6px;align-items:center">
+               ${exam.recDaily && exam.recDaily !== this.settings.dailyNew ? `<button type="button" class="btn primary sm" style="min-height:28px;font-size:12px" id="btn-apply-rec">采纳 ${exam.recDaily}词/天</button>` : ''}
+               <button type="button" class="btn ghost sm" style="min-height:28px;font-size:12px;padding:0 6px" id="btn-edit-exam">调整</button>
+             </div>
+           </div>`
+        : '';
+
       root.innerHTML = `
-        <div class="chip-scroll" style="margin-bottom:12px" id="today-deck-chips">${deckChipsHtml}</div>
+        <div class="chip-scroll" style="margin-bottom:8px" id="today-deck-chips">${deckChipsHtml}</div>
+        ${unitChipsHtml}
+        ${examBarHtml}
 
         <div class="card hero-card">
-          <div class="hero-top">
-            <div>
-              <h2 class="hero-greeting">${activeDeck ? U.esc(activeDeck.name) : '全部大学英语词书'}</h2>
-              <div class="hero-meta">${U.dayLabel(today)} 周${U.weekday(today)} · 目标记忆保持率 ${Math.round(this.settings.retention * 100)}%</div>
+          <div class="hero-main-row">
+            <div style="min-width:0;flex:1">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h2 class="hero-greeting">${activeDeck ? U.esc(activeDeck.name) : '全部大学英语词书'}${this.settings.activeUnit ? ' · ' + U.esc(this.settings.activeUnit) : ''}</h2>
+              </div>
+              <div class="hero-meta">
+                ${U.dayLabel(today)} 周${U.weekday(today)} · 保持率目标 ${Math.round(this.settings.retention * 100)}%
+                ${plan.tomorrowDue ? ` · 明天待复 ${plan.tomorrowDue} 词` : ''}
+                ${!exam ? ` · <button type="button" id="btn-set-exam" style="border:none;background:none;padding:0;color:var(--accent-ink);font-weight:600;cursor:pointer">设考期目标</button>` : ''}
+              </div>
+              <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                <span class="streak-pill">连续 ${streak} 天</span>
+                ${plan.estMin ? `<span class="pill">预计约 ${plan.estMin} 分钟</span>` : ''}
+              </div>
             </div>
-            <div class="streak-pill">连续 ${streak} 天</div>
+            <div class="hero-ring" title="今日计划完成度 ${pct}%">
+              <svg viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="${r}" fill="none" stroke="var(--bg-subtle)" stroke-width="6" />
+                <circle cx="32" cy="32" r="${r}" fill="none" stroke="${pct >= 100 ? 'var(--c-good)' : 'var(--accent)'}" stroke-width="6" stroke-linecap="round" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" />
+              </svg>
+              <div class="hero-ring-txt">${pct}%<small>今日</small></div>
+            </div>
           </div>
 
           <div class="today-nums">
@@ -447,8 +591,8 @@
 
           <div class="today-progress-wrap">
             <div class="today-progress-head">
-              <span>今日已完成：新学 ${plan.todayLog.newCount || 0} · 复习 ${plan.todayLog.reviews || 0}${plan.todayLog.ms ? ' · ' + U.fmtDuration(plan.todayLog.ms) : ''}</span>
-              <span>${pct}%</span>
+              <span>今日已完成：新学 ${plan.todayLog.newCount || 0} · 复习 ${plan.todayLog.reviews || 0}${plan.todayLog.ms ? ' · 用时 ' + U.fmtDuration(plan.todayLog.ms) : ''}</span>
+              <span>剩余未学 ${plan.allNewCount}</span>
             </div>
             <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
           </div>
@@ -474,7 +618,7 @@
             </button>
             <button type="button" class="quick-btn" id="q-upload">
               <strong>上传新词表</strong>
-              <span>支持 Excel / Word / PDF / 文本</span>
+              <span>支持多文件 Excel/Word/PDF</span>
             </button>
           </div>
         </div>
@@ -495,11 +639,33 @@
       U.$$('#today-deck-chips .chip', root).forEach((ch) => {
         ch.addEventListener('click', () => {
           this.settings.activeDeckId = ch.dataset.deck;
+          this.settings.activeUnit = '';
           this.browse.deckId = ch.dataset.deck;
           this.saveSettings();
           this.renderToday();
         });
       });
+      U.$$('#today-unit-chips .chip', root).forEach((ch) => {
+        ch.addEventListener('click', () => {
+          this.settings.activeUnit = ch.dataset.unit;
+          this.saveSettings();
+          this.renderToday();
+        });
+      });
+
+      const applyRec = U.$('#btn-apply-rec', root);
+      if (applyRec && exam) {
+        applyRec.addEventListener('click', () => {
+          this.settings.dailyNew = exam.recDaily;
+          this.saveSettings().then(() => {
+            U.toast('已将每日新词目标设为 ' + exam.recDaily + ' 词', 'ok');
+            this.renderToday();
+          });
+        });
+      }
+      const setExam = U.$('#btn-set-exam', root) || U.$('#btn-edit-exam', root);
+      if (setExam) setExam.addEventListener('click', () => this.openExamModal());
+
       const startBtn = U.$('#btn-start-study', root);
       if (startBtn) startBtn.addEventListener('click', () => this.startStudy(0));
       const extraBtn = U.$('#btn-extra-new', root);
@@ -510,18 +676,58 @@
       U.$('#q-cram', root).addEventListener('click', () => this.openCramModal());
       U.$('#q-spell', root).addEventListener('click', () => this.openCramModal('spell'));
       U.$('#q-leech', root).addEventListener('click', () => {
-        if (!leeches.length) return U.toast('当前词书中还没有高频易忘词，继续保持！', 'info');
+        if (!leeches.length) return U.toast('当前范围还没有高频易忘词，继续保持！', 'info');
         this.startCram(leeches.map((c) => c.id), 'mix', '顽固错词攻克');
       });
       U.$('#q-upload', root).addEventListener('click', () => this.setTab('import'));
       U.$('#btn-science-card', root).addEventListener('click', () => this.openScienceModal());
     },
 
+    openExamModal() {
+      const s = this.settings;
+      U.modal({
+        title: '设置备考目标日期',
+        body: `
+          <p class="card-sub" style="margin-bottom:12px">设置考试日期后，首页会根据剩余未学词量自动为你推荐每日新词数（自动预留考前 2 天用于纯复习）。</p>
+          <div class="field"><label>考试名称</label><input type="text" class="input sm" id="ex-name" value="${U.esc(s.examName)}" placeholder="如：大学英语期末考 / 四级 CET-4" /></div>
+          <div class="field"><label>考试日期</label><input type="date" class="input sm" id="ex-date" value="${U.esc(s.examDate)}" /></div>
+        `,
+        actions: [
+          ...(s.examDate
+            ? [{
+                label: '清除目标',
+                cls: 'ghost',
+                onClick: () => {
+                  s.examDate = '';
+                  s.examName = '';
+                  this.saveSettings().then(() => { U.toast('已清除考期目标', 'info'); this.renderToday(); });
+                  return true;
+                },
+              }]
+            : [{ label: '取消', cls: 'ghost' }]),
+          {
+            label: '保存',
+            cls: 'primary',
+            onClick: (m) => {
+              s.examName = U.$('#ex-name', m).value.trim() || '目标考试';
+              s.examDate = U.$('#ex-date', m).value.trim();
+              this.saveSettings().then(() => {
+                U.toast(s.examDate ? '备考目标已保存' : '已清除考期目标', 'ok');
+                this.renderToday();
+              });
+              return true;
+            },
+          },
+        ],
+      });
+    },
+
     /* ---------------- 考前突击弹窗 ---------------- */
     openCramModal(defaultType) {
-      const scope = this.cardsInScope().filter((c) => !c.suspended);
+      const scope = this.cardsInScope(this.settings.activeDeckId, '').filter((c) => !c.suspended);
       if (!scope.length) return U.toast('当前词书没有可用单词', 'warn');
       const units = Array.from(new Set(scope.map((c) => c.unit).filter(Boolean)));
+      const defRange = this.settings.activeUnit ? 'unit:' + this.settings.activeUnit : 'all';
       U.modal({
         title: '自由强化 / 考前突击',
         body: `
@@ -529,11 +735,11 @@
           <div class="field">
             <label>练习范围</label>
             <select class="select" id="cram-range">
-              <option value="all">当前词书全部单词（${scope.length} 词）</option>
+              <option value="all" ${defRange === 'all' ? 'selected' : ''}>当前词书全部单词（${scope.length} 词）</option>
               <option value="learned">已学过的单词（${scope.filter((c) => c.state !== 'new').length} 词）</option>
               <option value="new">尚未学的新词（${scope.filter((c) => c.state === 'new').length} 词）</option>
               <option value="hard">高难度 / 易错词（${scope.filter((c) => c.leech || c.lapses > 0 || (c.D || 0) >= 6.5).length} 词）</option>
-              ${units.map((u) => `<option value="unit:${U.esc(u)}">单元：${U.esc(u)}（${scope.filter((c) => c.unit === u).length} 词）</option>`).join('')}
+              ${units.map((u) => `<option value="unit:${U.esc(u)}" ${defRange === 'unit:' + u ? 'selected' : ''}>单元：${U.esc(u)}（${scope.filter((c) => c.unit === u).length} 词）</option>`).join('')}
             </select>
           </div>
           <div class="field-row">
@@ -586,9 +792,38 @@
     },
 
     /* ========================================================================
-       学习会话启动与渲染
+       学习会话启动、自动跳转与渲染
        ======================================================================== */
-    startStudy(extraNew) {
+    cancelAutoAdvance(quiet) {
+      if (this._autoTimer) {
+        clearTimeout(this._autoTimer);
+        this._autoTimer = null;
+        if (!quiet && this.studyUI && this.studyUI.autoPending) {
+          this.studyUI.autoPending = false;
+          this.studyUI.banner = { cls: 'good', text: '已暂停自动跳转，查看完点击下方继续' };
+          this.renderStudy();
+        }
+      }
+    },
+
+    scheduleAutoAdvance(rating, ms) {
+      this.cancelAutoAdvance(true);
+      if (!this.settings.autoAdvance) return;
+      if (this.studyUI) this.studyUI.autoPending = true;
+      this._autoTimer = setTimeout(() => {
+        this._autoTimer = null;
+        if (this.session && this.studyUI && !this.studyUI.done && this.studyUI.autoPending) {
+          this.commitAnswer(rating);
+        }
+      }, ms || 850);
+    },
+
+    startStudy(extraNew, overrideDeckId) {
+      if (overrideDeckId != null) {
+        this.settings.activeDeckId = overrideDeckId;
+        this.settings.activeUnit = '';
+        this.saveSettings();
+      }
       const plan = this.computeTodayPlan();
       const active = plan.learning.map((c) => ({
         cardId: c.id,
@@ -602,7 +837,7 @@
       const reviewIds = plan.reviews.map((c) => c.id);
       let newIds;
       if (extraNew > 0) {
-        const allNew = this.cardsInScope()
+        const allNew = this.cardsInScope(this.settings.activeDeckId, this.settings.activeUnit)
           .filter((c) => !c.suspended && c.state === 'new')
           .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
         newIds = allNew.slice(0, extraNew).map((c) => c.id);
@@ -610,7 +845,7 @@
         newIds = plan.newQueue.map((c) => c.id);
       }
       if (!active.length && !reviewIds.length && !newIds.length) {
-        return U.toast('当前没有可学习的单词', 'info');
+        return U.toast('当前范围没有待学习或待复习的单词', 'info');
       }
       this.session = new VT.Session(this, { mode: 'study', active, reviewIds, newIds });
       this.sessionTitle = '科学学习';
@@ -625,12 +860,14 @@
     },
 
     enterStudyMode() {
+      this.cancelAutoAdvance(true);
       document.body.classList.add('in-study');
       U.$$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-study'));
       this.prepareNextCard();
     },
 
     exitStudy() {
+      this.cancelAutoAdvance(true);
       if (VT.tts.ok) { try { speechSynthesis.cancel(); } catch (e) {} }
       this.session = null;
       this.studyUI = null;
@@ -640,10 +877,12 @@
     },
 
     prepareNextCard(existingItem) {
+      this.cancelAutoAdvance(true);
       if (!this.session) return;
       const it = existingItem || this.session.next();
       if (!it) {
         this.studyUI = { done: true };
+        sfx.play('done');
         this.renderStudy();
         return;
       }
@@ -675,12 +914,14 @@
         spellResult: null,
         hintLevel: 0,
         pendingRating: null,
+        autoPending: false,
         banner: null,
         retypeDone: false,
+        justEntered: true,
+        justWrong: false,
       };
       this.renderStudy();
 
-      // 自动发音策略：看词类/听力类立即发音；中→英/拼写/填空在揭示答案后发音
       if (this.settings.autoSpeak || qtype === 'listen' || qtype === 'dictation') {
         if (qtype === 'intro' || qtype === 'flip' || qtype === 'ec' || qtype === 'listen' || qtype === 'dictation') {
           this.speak(card.word);
@@ -694,6 +935,14 @@
       VT.tts.speak(text, this.settings.accent, rate);
     },
 
+    highlightExample(card) {
+      const ex = card.example || '';
+      if (!ex) return '';
+      const info = Q.clozeInfo(card);
+      if (!info) return U.esc(ex);
+      return `${U.esc(info.before)}<mark class="ex-hl">${U.esc(info.answer)}</mark>${U.esc(info.after)}`;
+    },
+
     makeHintMask(word, level) {
       const clean = String(word || '').split('/')[0].replace(/\(.*?\)/g, '').trim();
       if (!clean) return '';
@@ -702,10 +951,28 @@
         .map((ch, i) => {
           if (!/[A-Za-z]/.test(ch)) return ch;
           if (i === 0) return ch;
+          if (level >= 3 && (i === clean.length - 1 || i % 2 === 0)) return ch;
           if (level >= 2 && (i === clean.length - 1 || i % 3 === 0)) return ch;
           return '_';
         })
         .join(' ');
+    },
+
+    letterCount(word) {
+      const clean = String(word || '').split('/')[0].replace(/\(.*?\)/g, '').trim();
+      return (clean.match(/[A-Za-z]/g) || []).length;
+    },
+
+    suspendCurrentCard() {
+      if (!this.session || !this.studyUI || !this.studyUI.card) return;
+      this.cancelAutoAdvance(true);
+      const card = this.studyUI.card;
+      card.suspended = true;
+      this.saveCard(card);
+      this.session._drop(card.id);
+      this.session.current = null;
+      U.toast('已斩掉「' + card.word + '」（后续不再出现，可在词库中恢复）', 'info', 2200);
+      this.prepareNextCard();
     },
 
     renderStudy() {
@@ -718,15 +985,17 @@
 
       const ui = this.studyUI;
       const card = ui.card;
-      const it = ui.item;
       const counts = this.session.counts();
       const pct = Math.round(this.session.progress() * 100);
       const qtype = ui.qtype;
       const activeEntry = this.session.active.find((a) => a.cardId === card.id);
       const today = this.today();
       const ret = this.cardRetrievability(card, today);
+      const canTapCardToFlip = !ui.revealed && (qtype === 'intro' || qtype === 'flip');
+      const cardAnimCls = (ui.justEntered ? 'anim-in ' : '') + (ui.justWrong ? 'anim-shake ' : '') + (canTapCardToFlip ? 'tappable' : '');
+      ui.justEntered = false;
+      ui.justWrong = false;
 
-      // 步进指示点（会话内扩展式提取进度）
       let stepHtml = '';
       if (activeEntry) {
         const total = activeEntry.done + activeEntry.steps.length;
@@ -737,18 +1006,16 @@
         stepHtml = `<span class="step-dots" title="会话内扩展式提取步骤">${dots.join('')}</span>`;
       }
 
-      // 卡片主体
-      let bodyHtml = '';
       const speakRow = (big) =>
         VT.tts.ok
           ? `<button type="button" class="speak-btn ${big ? 'big' : ''}" data-act="speak">
                <span>🔊</span><span>${big ? '播放发音' : this.settings.accent === 'uk' ? '英音' : '美音'}</span>
-             </button>` +
-            (big
-              ? ` <button type="button" class="speak-btn" data-act="speak-slow">慢速 0.7x</button>`
-              : '')
+             </button>
+             <button type="button" class="speak-btn" data-act="flip-accent" title="一键切换英音 / 美音">${this.settings.accent === 'uk' ? '换美音' : '换英音'}</button>` +
+            (big ? `<button type="button" class="speak-btn" data-act="speak-slow">慢速 0.7x</button>` : '')
           : '';
 
+      let bodyHtml = '';
       if (qtype === 'intro' || qtype === 'flip') {
         bodyHtml = `
           <div class="word-hero">
@@ -757,7 +1024,7 @@
               ${card.phonetic ? `<span class="phonetic-text">${U.esc(card.phonetic)}</span>` : ''}
               ${speakRow(false)}
             </div>
-            ${!ui.revealed ? `<p class="card-sub" style="margin-top:16px">${qtype === 'intro' ? '先在脑中尝试回忆中文意思，再点击下方查看答案' : '回想它的词性与核心中文释义'}</p>` : ''}
+            ${!ui.revealed ? `<p class="card-sub" style="margin-top:16px">${qtype === 'intro' ? '先在脑中尝试回忆中文意思，轻点卡片或下方按钮查看' : '回想它的词性与核心中文释义，轻点卡片翻面'}</p>` : ''}
           </div>
         `;
       } else if (qtype === 'ec') {
@@ -796,14 +1063,16 @@
         bodyHtml = this.renderTypingBodyHtml(ui, speakRow);
       }
 
-      // 揭示区（释义 + 例句 + 助记 + FSRS 指标）
       let revealHtml = '';
       if (ui.revealed) {
         revealHtml = `
           <div class="reveal-panel">
             ${
               ui.banner
-                ? `<div class="feedback-banner ${ui.banner.cls}"><span>${U.esc(ui.banner.text)}</span></div>`
+                ? `<div class="feedback-banner ${ui.banner.cls} ${ui.autoPending ? 'auto-bar-wrap' : ''}" id="fb-banner">
+                     <span>${U.esc(ui.banner.text)}</span>
+                     ${ui.autoPending ? `<button type="button" class="btn ghost sm" style="min-height:24px;padding:0 8px;font-size:12px;color:inherit" data-act="pause-auto">停下来看</button><div class="auto-bar-line" style="--auto-ms:850ms"></div>` : ''}
+                   </div>`
                 : ''
             }
             ${
@@ -826,29 +1095,27 @@
             ${
               card.example
                 ? `<div class="example-box">
-                     <div class="example-en">${U.esc(card.example)} ${VT.tts.ok ? `<button type="button" class="speak-btn" style="padding:2px 7px;font-size:11px;margin-left:4px" data-act="speak-ex">🔊</button>` : ''}</div>
+                     <div class="example-en">${this.highlightExample(card)} ${VT.tts.ok ? `<button type="button" class="speak-btn" style="padding:2px 7px;font-size:11px;margin-left:4px" data-act="speak-ex">🔊</button>` : ''}</div>
                      ${card.exampleCn ? `<div class="example-cn">${U.esc(card.exampleCn)}</div>` : ''}
                    </div>`
                 : ''
             }
-            ${
-              card.note
-                ? `<div class="note-box"><strong>助记</strong>${U.esc(card.note)}</div>`
-                : ''
-            }
+            ${card.note ? `<div class="note-box"><strong>助记</strong>${U.esc(card.note)}</div>` : ''}
             <div class="mem-meta-row">
               <span>${
                 card.S > 0
                   ? `稳定度 ${U.fmtIvl(card.S)} · 难度 ${(card.D || 5).toFixed(1)}/10${ret != null ? ' · 提取率 ' + Math.round(ret * 100) + '%' : ''}`
                   : '新词首次编码'
               }</span>
-              <button type="button" class="btn ghost sm" style="min-height:28px;padding:0 8px" data-act="edit-card">${card.note ? '编辑卡片' : '+ 加助记'}</button>
+              <div style="display:flex;gap:4px">
+                <button type="button" class="btn ghost sm" style="min-height:28px;padding:0 8px" data-act="suspend-card" title="这个词太熟了，不再出现在复习计划中">斩词跳过</button>
+                <button type="button" class="btn ghost sm" style="min-height:28px;padding:0 8px" data-act="edit-card">${card.note ? '编辑' : '+ 加助记'}</button>
+              </div>
             </div>
           </div>
         `;
       }
 
-      // 底部操作区
       const dockHtml = this.renderStudyDockHtml(ui);
 
       root.innerHTML = `
@@ -863,6 +1130,7 @@
               <span class="sc-review">复 ${counts.review}</span>
             </div>
             <div class="study-tools">
+              <button type="button" class="mini-toggle ${this.settings.autoAdvance ? 'on' : ''}" id="study-auto-toggle" title="答对选择题/拼写后自动跳转下一题">连跳</button>
               <button type="button" class="icon-btn" id="study-undo" title="撤销上一题 (Z)" ${this.session.canUndo() ? '' : 'disabled'}>↩</button>
               <button type="button" class="icon-btn" id="study-edit" title="编辑此词 / 助记">✎</button>
             </div>
@@ -870,7 +1138,7 @@
           <div class="study-prog"><div class="study-prog-fill" style="width:${pct}%"></div></div>
 
           <div class="study-stage">
-            <div class="study-card">
+            <div class="study-card ${cardAnimCls}" id="study-card">
               <div class="study-card-meta">
                 <div class="meta-left">
                   <span class="pill accent">${U.esc(Q.TYPE_LABEL[qtype] || qtype)}</span>
@@ -892,12 +1160,49 @@
       // 绑定事件
       U.$('#study-exit', root).addEventListener('click', () => this.exitStudy());
       U.$('#study-undo', root).addEventListener('click', () => this.doUndo());
-      U.$('#study-edit', root).addEventListener('click', () => this.openCardModal(card.id, true));
+      U.$('#study-edit', root).addEventListener('click', () => {
+        this.cancelAutoAdvance();
+        this.openCardModal(card.id, true);
+      });
+      U.$('#study-auto-toggle', root).addEventListener('click', () => {
+        this.settings.autoAdvance = !this.settings.autoAdvance;
+        if (!this.settings.autoAdvance) this.cancelAutoAdvance();
+        this.saveSettings();
+        U.toast(this.settings.autoAdvance ? '已开启答对自动连跳' : '已关闭自动连跳（每题手动切换）', 'info', 1400);
+        this.renderStudy();
+      });
 
-      U.$$('[data-act="speak"]', root).forEach((b) => b.addEventListener('click', () => this.speak(card.word, false)));
-      U.$$('[data-act="speak-slow"]', root).forEach((b) => b.addEventListener('click', () => this.speak(card.word, true)));
-      U.$$('[data-act="speak-ex"]', root).forEach((b) => b.addEventListener('click', () => this.speak(card.example, false)));
-      U.$$('[data-act="edit-card"]', root).forEach((b) => b.addEventListener('click', () => this.openCardModal(card.id, true)));
+      const studyCardEl = U.$('#study-card', root);
+      if (canTapCardToFlip) {
+        studyCardEl.addEventListener('click', (e) => {
+          if (e.target.closest('button, a, input, textarea')) return;
+          this.revealFlip();
+        });
+      } else if (ui.autoPending) {
+        studyCardEl.addEventListener('click', (e) => {
+          if (e.target.closest('[data-act="speak"], [data-act="speak-ex"], [data-act="flip-accent"]')) {
+            this.cancelAutoAdvance();
+            return;
+          }
+          if (!e.target.closest('button, input')) this.cancelAutoAdvance();
+        });
+      }
+
+      U.$$('[data-act="pause-auto"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.cancelAutoAdvance(); }));
+      U.$$('[data-act="speak"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.word, false); }));
+      U.$$('[data-act="speak-slow"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.word, true); }));
+      U.$$('[data-act="speak-ex"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.cancelAutoAdvance(); this.speak(card.example, false); }));
+      U.$$('[data-act="flip-accent"]', root).forEach((b) => {
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.settings.accent = this.settings.accent === 'uk' ? 'us' : 'uk';
+          this.saveSettings();
+          this.speak(card.word, false);
+          this.renderStudy();
+        });
+      });
+      U.$$('[data-act="edit-card"]', root).forEach((b) => b.addEventListener('click', () => { this.cancelAutoAdvance(); this.openCardModal(card.id, true); }));
+      U.$$('[data-act="suspend-card"]', root).forEach((b) => b.addEventListener('click', () => this.suspendCurrentCard()));
 
       U.$$('.choice-btn', root).forEach((b) => {
         b.addEventListener('click', () => this.handleChoice(parseInt(b.dataset.idx, 10)));
@@ -926,18 +1231,13 @@
       }
       const hintBtn = U.$('#btn-spell-hint', root);
       if (hintBtn) {
-        hintBtn.addEventListener('click', () => {
-          ui.hintLevel = Math.min(2, ui.hintLevel + 1);
-          this.renderStudy();
-        });
+        hintBtn.addEventListener('click', () => this.bumpSpellHint());
       }
 
       const spellForm = U.$('#spell-form', root);
       if (spellForm) {
         const inp = U.$('#spell-input', root);
-        if (inp && !ui.revealed) {
-          setTimeout(() => inp.focus(), 40);
-        }
+        if (inp && !ui.revealed) setTimeout(() => inp.focus(), 40);
         spellForm.addEventListener('submit', (e) => {
           e.preventDefault();
           if (inp) this.handleSpellSubmit(inp.value);
@@ -952,14 +1252,25 @@
           const chk = Q.checkSpelling(rinp.value, target, ui.cloze ? [card.word] : null);
           if (chk.verdict === 'correct') {
             ui.retypeDone = true;
+            sfx.play('ok');
             U.toast('跟拼正确！加深了拼写印象', 'ok', 1500);
             this.renderStudy();
           } else {
+            sfx.play('wrong');
             U.toast('再核对一下字母顺序哦', 'warn', 1500);
             rinp.focus();
           }
         });
       }
+    },
+
+    bumpSpellHint() {
+      const ui = this.studyUI;
+      if (!ui || ui.revealed) return;
+      if (ui.qtype !== 'spell' && ui.qtype !== 'dictation' && ui.qtype !== 'cloze') return;
+      if (ui.hintLevel >= 3) return;
+      ui.hintLevel++;
+      this.renderStudy();
     },
 
     renderChoiceListHtml(ui, mode) {
@@ -990,6 +1301,9 @@
     renderTypingBodyHtml(ui, speakRow) {
       const card = ui.card;
       const qtype = ui.qtype;
+      const target = ui.cloze ? ui.cloze.answer : card.word;
+      const nLetters = this.letterCount(target);
+
       let promptHtml = '';
       if (qtype === 'spell') {
         promptHtml = `
@@ -1016,8 +1330,8 @@
       }
 
       if (!ui.revealed) {
-        const target = ui.cloze ? ui.cloze.answer : card.word;
         const mask = ui.hintLevel > 0 ? this.makeHintMask(target, ui.hintLevel) : '';
+        const hintLabel = ui.hintLevel === 0 ? '提示首字母' : ui.hintLevel === 1 ? '再多提示' : ui.hintLevel === 2 ? '更多字母' : '已全提示';
         return `
           ${promptHtml}
           <form class="spell-form" id="spell-form" autocomplete="off">
@@ -1025,7 +1339,7 @@
               type="text"
               id="spell-input"
               class="spell-input"
-              placeholder="输入英文拼写..."
+              placeholder="输入英文拼写（${nLetters} 字母）…"
               autocapitalize="off"
               autocorrect="off"
               autocomplete="off"
@@ -1033,14 +1347,13 @@
               enterkeyhint="done"
             />
             <div class="spell-hint-row">
-              <span class="spell-mask">${U.esc(mask)}</span>
-              <button type="button" class="btn ghost sm" id="btn-spell-hint">${ui.hintLevel === 0 ? '提示首字母 (H)' : ui.hintLevel === 1 ? '再多提示一点' : '已显示提示'}</button>
+              <span class="spell-mask">${U.esc(mask || (nLetters ? nLetters + ' 个字母' : ''))}</span>
+              <button type="button" class="btn ghost sm" id="btn-spell-hint" ${ui.hintLevel >= 3 ? 'disabled' : ''}>${hintLabel}<span class="kbd desktop-kbd">Alt+H</span></button>
             </div>
           </form>
         `;
       }
 
-      // 拼写结果 diff 展示
       const res = ui.spellResult;
       if (!res) return promptHtml;
       const marks = U.diffMarks(res.typed || '', res.target);
@@ -1084,7 +1397,7 @@
       const it = ui.item;
       if (qtype === 'intro' || qtype === 'flip') {
         if (!ui.revealed) {
-          return `<button type="button" class="btn primary lg block" id="btn-reveal">${qtype === 'intro' ? '查看释义并自评' : '显示答案'}</button>`;
+          return `<button type="button" class="btn primary lg block" id="btn-reveal">${qtype === 'intro' ? '查看释义并自评' : '显示答案'}<span class="kbd desktop-kbd" style="color:#fff;border-color:rgba(255,255,255,0.35);background:rgba(255,255,255,0.12)">Space</span></button>`;
         }
         if (it.kind === 'intro') {
           return `
@@ -1119,7 +1432,6 @@
           </div>`;
       }
 
-      // spell / dictation / cloze
       if (!ui.revealed) {
         return `
           <div class="dock-row">
@@ -1158,14 +1470,16 @@
       const picked = ui.options[idx];
       if (picked.correct) {
         ui.pendingRating = 3;
-        ui.banner = { cls: 'good', text: '回答正确！提取成功，记忆轨迹已强化' };
+        ui.banner = { cls: 'good', text: this.settings.autoAdvance ? '回答正确！即将自动下一题…' : '回答正确！提取成功，记忆轨迹已强化' };
+        sfx.play('ok');
+        if (this.settings.autoAdvance) this.scheduleAutoAdvance(3, 850);
       } else {
         ui.pendingRating = 1;
+        ui.justWrong = true;
         ui.banner = { cls: 'again', text: '答错了，没关系——系统将在几张卡片后再次强化它' };
+        sfx.play('wrong');
       }
-      if (this.settings.autoSpeak || ui.qtype === 'ce') {
-        this.speak(ui.card.word);
-      }
+      if (this.settings.autoSpeak || ui.qtype === 'ce') this.speak(ui.card.word);
       this.renderStudy();
     },
 
@@ -1181,16 +1495,28 @@
       ui.spellResult = chk;
       ui.revealed = true;
       if (chk.verdict === 'correct') {
-        ui.pendingRating = ui.hintLevel >= 2 ? 2 : 3;
+        const rating = ui.hintLevel >= 2 ? 2 : 3;
+        ui.pendingRating = rating;
+        sfx.play('ok');
         ui.banner = {
-          cls: ui.hintLevel >= 2 ? 'hard' : 'good',
-          text: ui.hintLevel >= 2 ? '借助提示拼对，标记为「困难」巩固' : '主动拼写正确！生成效应显著提升记忆保持率',
+          cls: rating === 2 ? 'hard' : 'good',
+          text:
+            rating === 2
+              ? '借助提示拼对，记作「困难」巩固'
+              : this.settings.autoAdvance
+              ? '拼写完全正确！即将自动下一题…'
+              : '主动拼写正确！生成效应显著提升记忆保持率',
         };
+        if (rating === 3 && this.settings.autoAdvance) this.scheduleAutoAdvance(3, 850);
       } else if (chk.verdict === 'almost') {
         ui.pendingRating = 2;
+        ui.justWrong = true;
+        sfx.play('wrong');
         ui.banner = { cls: 'hard', text: '仅差 1 个字母！可以重新拼写一次或记作「困难」继续' };
       } else {
         ui.pendingRating = 1;
+        ui.justWrong = true;
+        sfx.play('wrong');
         ui.banner = { cls: 'again', text: '拼写有误，已自动加入稍后脚手架复习' };
       }
       if (this.settings.autoSpeak) this.speak(ui.card.word);
@@ -1202,6 +1528,8 @@
       if (!ui || ui.revealed) return;
       ui.revealed = true;
       ui.pendingRating = 1;
+      ui.justWrong = true;
+      sfx.play('wrong');
       if (ui.qtype === 'spell' || ui.qtype === 'dictation' || ui.qtype === 'cloze') {
         const target = ui.cloze ? ui.cloze.answer : ui.card.word;
         ui.spellResult = { verdict: 'wrong', dist: target.length, target, typed: '' };
@@ -1212,6 +1540,7 @@
     },
 
     commitAnswer(rating) {
+      this.cancelAutoAdvance(true);
       if (!this.session || !this.studyUI || !this.studyUI.item) return;
       const ms = Date.now() - (this.studyUI.item.shownAt || Date.now());
       const res = this.session.answer({ rating, ms });
@@ -1226,6 +1555,7 @@
     },
 
     doUndo() {
+      this.cancelAutoAdvance(true);
       if (!this.session || !this.session.canUndo()) return;
       const prev = this.session.undo();
       if (prev) {
@@ -1246,7 +1576,7 @@
             <span style="width:36px"></span>
           </div>
           <div class="study-stage">
-            <div class="study-card">
+            <div class="study-card anim-in">
               <div class="empty-state" style="padding:12px 0 4px">
                 <div class="empty-icon" style="background:var(--c-good-bg);color:var(--c-good)">✓</div>
                 <h2 class="empty-title">${this.session.mode === 'cram' ? '突击练习已完成！' : '今日这一轮圆满完成！'}</h2>
@@ -1307,8 +1637,19 @@
       const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
       const ui = this.studyUI;
 
+      // 拼写输入框中也支持 Alt+H 触发提示
+      if (e.altKey && (e.key === 'h' || e.key === 'H')) {
+        e.preventDefault();
+        this.bumpSpellHint();
+        return;
+      }
       if (typing) return;
 
+      if (e.key === 'h' || e.key === 'H') {
+        e.preventDefault();
+        this.bumpSpellHint();
+        return;
+      }
       if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         this.speak(ui.card.word);
@@ -1341,12 +1682,112 @@
     },
 
     /* ========================================================================
-       视图 2：词书与词库管理
+       视图 2：词书与词库管理（支持中文输入法零抖动搜索）
        ======================================================================== */
+    getFilteredBrowseCards() {
+      const today = this.today();
+      const scopeCards = this.cardsInScope(this.browse.deckId, '');
+      const q = this.browse.query.trim().toLowerCase();
+      return scopeCards.filter((c) => {
+        if (this.browse.unit && c.unit !== this.browse.unit) return false;
+        if (this.browse.status === 'due' && (c.suspended || c.state === 'new' || (c.dueDay != null && c.dueDay > today))) return false;
+        if (this.browse.status === 'new' && c.state !== 'new') return false;
+        if (this.browse.status === 'learning' && c.state !== 'learning' && c.state !== 'relearning') return false;
+        if (this.browse.status === 'review' && c.state !== 'review') return false;
+        if (this.browse.status === 'mastered' && !(c.state === 'review' && (c.S || 0) >= 21)) return false;
+        if (this.browse.status === 'leech' && !c.leech) return false;
+        if (this.browse.status === 'suspended' && !c.suspended) return false;
+        if (q) {
+          const hay = (c.word + ' ' + c.meaning + ' ' + c.unit + ' ' + c.note).toLowerCase();
+          if (hay.indexOf(q) < 0) return false;
+        }
+        return true;
+      });
+    },
+
+    renderWordListOnly() {
+      const root = U.$('#view-decks');
+      const box = U.$('#deck-word-results', root);
+      if (!box) return;
+      const today = this.today();
+      const filtered = this.getFilteredBrowseCards();
+      const shown = filtered.slice(0, this.browse.limit);
+
+      const cntEl = U.$('#deck-filtered-count', root);
+      if (cntEl) cntEl.textContent = String(filtered.length);
+      const cramBtn = U.$('#btn-cram-filtered', root);
+      if (cramBtn) {
+        cramBtn.hidden = !filtered.length;
+        cramBtn.textContent = `突击这 ${Math.min(filtered.length, 40)} 词`;
+      }
+
+      if (!shown.length) {
+        box.innerHTML = `<div class="empty-state" style="padding:24px 0"><p class="card-sub">当前筛选条件下没有匹配的单词。</p></div>`;
+        return;
+      }
+
+      box.innerHTML =
+        `<div class="word-list">` +
+        shown
+          .map((c) => {
+            const pillCls = c.leech ? 'leech' : c.state === 'new' ? 'new' : c.state === 'review' ? 'review' : 'learn';
+            const pillTxt =
+              c.suspended
+                ? '已暂停'
+                : c.state === 'new'
+                ? '未学'
+                : c.state === 'review'
+                ? (c.S >= 21 ? '已掌握 · ' : '') + U.fmtDue(c.dueDay, today)
+                : '巩固中';
+            return `
+              <div class="word-row ${c.suspended ? 'is-suspended' : ''}" data-cid="${U.esc(c.id)}">
+                <div class="wr-main">
+                  <div class="wr-top">
+                    <span class="wr-word">${U.esc(c.word)}</span>
+                    ${c.phonetic ? `<span class="wr-phon">${U.esc(c.phonetic)}</span>` : ''}
+                  </div>
+                  <div class="wr-meaning">${c.pos ? `<span class="pos-tag">${U.esc(c.pos)}</span>` : ''}${U.esc(c.meaning || '（无释义）')}</div>
+                  <div class="wr-tags">
+                    ${c.unit ? `<span class="pill">${U.esc(c.unit)}</span>` : ''}
+                    ${c.leech ? `<span class="pill leech">顽固词</span>` : ''}
+                    ${c.note ? `<span class="pill">有助记</span>` : ''}
+                  </div>
+                </div>
+                <div class="wr-right">
+                  <span class="pill ${pillCls}">${U.esc(pillTxt)}</span>
+                  ${VT.tts.ok ? `<button type="button" class="speak-btn" style="padding:3px 8px;font-size:11.5px" data-say="${U.esc(c.word)}">🔊</button>` : ''}
+                </div>
+              </div>`;
+          })
+          .join('') +
+        `</div>` +
+        (filtered.length > shown.length
+          ? `<button type="button" class="btn soft block" style="margin-top:12px" id="btn-more-words">加载更多（剩余 ${filtered.length - shown.length} 词）</button>`
+          : '');
+
+      const moreBtn = U.$('#btn-more-words', box);
+      if (moreBtn) {
+        moreBtn.addEventListener('click', () => {
+          this.browse.limit += 80;
+          this.renderWordListOnly();
+        });
+      }
+      U.$$('[data-say]', box).forEach((b) => {
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.speak(b.dataset.say);
+        });
+      });
+      U.$$('.word-row[data-cid]', box).forEach((row) => {
+        row.addEventListener('click', () => this.openCardModal(row.dataset.cid, false));
+      });
+    },
+
     renderDecks() {
       const root = U.$('#view-decks');
       const decks = Array.from(this.decks.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       const today = this.today();
+      const scnt = this.sampleCount();
 
       if (!decks.length) {
         root.innerHTML = `
@@ -1356,7 +1797,7 @@
             <p class="empty-desc">上传你的大学英语单词表，或者新建空白词书手动录入。</p>
             <div class="empty-actions">
               <button type="button" class="btn primary" id="d-go-import">去上传词表</button>
-              <button type="button" class="btn soft" id="d-load-sample">加载 30 词示例</button>
+              <button type="button" class="btn soft" id="d-load-sample">加载示例词表（${scnt}词）</button>
               <button type="button" class="btn" id="d-new-empty">新建空白词书</button>
             </div>
           </div>`;
@@ -1372,7 +1813,7 @@
 
       const deckCardsHtml = decks
         .map((d) => {
-          const list = this.cardsInScope(d.id);
+          const list = this.cardsInScope(d.id, '');
           const n = list.length || 1;
           const mastered = list.filter((c) => c.state === 'review' && (c.S || 0) >= 21).length;
           const reviewing = list.filter((c) => c.state === 'review' && (c.S || 0) < 21).length;
@@ -1396,37 +1837,21 @@
                 <div class="mb-review" style="width:${(reviewing / n) * 100}%"></div>
                 <div class="mb-learn" style="width:${(learning / n) * 100}%"></div>
               </div>
-              <div class="deck-legend">
-                <span>长期掌握 ${mastered}</span>
-                <span>巩固中 ${reviewing + learning}</span>
-                <span>未学 ${list.length - mastered - reviewing - learning}</span>
+              <div class="deck-study-row">
+                <div class="deck-legend">
+                  <span>掌握 ${mastered}</span>
+                  <span>巩固 ${reviewing + learning}</span>
+                  <span>未学 ${list.length - mastered - reviewing - learning}</span>
+                </div>
+                <button type="button" class="btn soft sm" style="min-height:30px;font-size:12.5px" data-dact="study" data-id="${U.esc(d.id)}">开始学习</button>
               </div>
             </div>`;
         })
         .join('');
 
-      // 筛选当前词条
-      const scopeCards = this.cardsInScope(this.browse.deckId);
+      const scopeCards = this.cardsInScope(this.browse.deckId, '');
       const units = Array.from(new Set(scopeCards.map((c) => c.unit).filter(Boolean)));
       if (this.browse.unit && !units.includes(this.browse.unit)) this.browse.unit = '';
-
-      const q = this.browse.query.trim().toLowerCase();
-      const filtered = scopeCards.filter((c) => {
-        if (this.browse.unit && c.unit !== this.browse.unit) return false;
-        if (this.browse.status === 'due' && (c.suspended || c.state === 'new' || (c.dueDay != null && c.dueDay > today))) return false;
-        if (this.browse.status === 'new' && c.state !== 'new') return false;
-        if (this.browse.status === 'learning' && c.state !== 'learning' && c.state !== 'relearning') return false;
-        if (this.browse.status === 'review' && c.state !== 'review') return false;
-        if (this.browse.status === 'mastered' && !(c.state === 'review' && (c.S || 0) >= 21)) return false;
-        if (this.browse.status === 'leech' && !c.leech) return false;
-        if (this.browse.status === 'suspended' && !c.suspended) return false;
-        if (q) {
-          const hay = (c.word + ' ' + c.meaning + ' ' + c.unit + ' ' + c.note).toLowerCase();
-          if (hay.indexOf(q) < 0) return false;
-        }
-        return true;
-      });
-      const shown = filtered.slice(0, this.browse.limit);
 
       root.innerHTML = `
         <div class="card-title-row">
@@ -1442,12 +1867,12 @@
         <div class="card">
           <div class="card-title-row" style="flex-wrap:wrap">
             <div>
-              <h3 class="card-title">${this.browse.deckId === 'all' ? '全部词条' : U.esc(this.decks.get(this.browse.deckId).name)}（${filtered.length}）</h3>
+              <h3 class="card-title">${this.browse.deckId === 'all' ? '全部词条' : U.esc(this.decks.get(this.browse.deckId).name)}（<span id="deck-filtered-count">0</span>）</h3>
               ${this.browse.deckId !== 'all' ? `<button type="button" class="btn ghost sm" id="btn-show-all-decks" style="padding:0;min-height:24px;font-size:12px">查看全部词书</button>` : ''}
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button type="button" class="btn soft sm" id="btn-add-word">+ 录一词</button>
-              ${filtered.length ? `<button type="button" class="btn sm" id="btn-cram-filtered">突击这 ${Math.min(filtered.length, 40)} 词</button>` : ''}
+              <button type="button" class="btn sm" id="btn-cram-filtered">突击当前词</button>
             </div>
           </div>
 
@@ -1474,49 +1899,12 @@
               : ''
           }
 
-          ${
-            shown.length
-              ? `<div class="word-list">
-                  ${shown
-                    .map((c) => {
-                      const pillCls = c.leech ? 'leech' : c.state === 'new' ? 'new' : c.state === 'review' ? 'review' : 'learn';
-                      const pillTxt =
-                        c.suspended
-                          ? '已暂停'
-                          : c.state === 'new'
-                          ? '未学'
-                          : c.state === 'review'
-                          ? (c.S >= 21 ? '已掌握 · ' : '') + U.fmtDue(c.dueDay, today)
-                          : '巩固中';
-                      return `
-                        <div class="word-row ${c.suspended ? 'is-suspended' : ''}" data-cid="${U.esc(c.id)}">
-                          <div class="wr-main">
-                            <div class="wr-top">
-                              <span class="wr-word">${U.esc(c.word)}</span>
-                              ${c.phonetic ? `<span class="wr-phon">${U.esc(c.phonetic)}</span>` : ''}
-                            </div>
-                            <div class="wr-meaning">${c.pos ? `<span class="pos-tag">${U.esc(c.pos)}</span>` : ''}${U.esc(c.meaning || '（无释义）')}</div>
-                            <div class="wr-tags">
-                              ${c.unit ? `<span class="pill">${U.esc(c.unit)}</span>` : ''}
-                              ${c.leech ? `<span class="pill leech">顽固词</span>` : ''}
-                              ${c.note ? `<span class="pill">有助记</span>` : ''}
-                            </div>
-                          </div>
-                          <div class="wr-right">
-                            <span class="pill ${pillCls}">${U.esc(pillTxt)}</span>
-                            ${VT.tts.ok ? `<button type="button" class="speak-btn" style="padding:3px 8px;font-size:11.5px" data-say="${U.esc(c.word)}">🔊</button>` : ''}
-                          </div>
-                        </div>`;
-                    })
-                    .join('')}
-                </div>
-                ${filtered.length > shown.length ? `<button type="button" class="btn soft block" style="margin-top:12px" id="btn-more-words">加载更多（剩余 ${filtered.length - shown.length} 词）</button>` : ''}`
-              : `<div class="empty-state" style="padding:24px 0"><p class="card-sub">当前筛选条件下没有匹配的单词。</p></div>`
-          }
+          <div id="deck-word-results"></div>
         </div>
       `;
 
-      // 事件绑定
+      this.renderWordListOnly();
+
       U.$('#btn-new-deck', root).addEventListener('click', () => this.createEmptyDeck());
       U.$('#btn-to-import', root).addEventListener('click', () => this.setTab('import'));
       const showAll = U.$('#btn-show-all-decks', root);
@@ -1536,6 +1924,7 @@
           this.browse.unit = '';
           this.browse.limit = 60;
           this.settings.activeDeckId = dc.dataset.deck;
+          this.settings.activeUnit = '';
           this.saveSettings();
           this.renderDecks();
         });
@@ -1546,38 +1935,36 @@
           e.stopPropagation();
           const act = btn.dataset.dact;
           const id = btn.dataset.id;
-          if (act === 'rename') this.renameDeck(id);
+          if (act === 'study') this.startStudy(0, id);
+          else if (act === 'rename') this.renameDeck(id);
           else if (act === 'export') this.exportDeckCSV(id);
           else if (act === 'del') this.deleteDeck(id);
         });
       });
 
       const searchInp = U.$('#word-search', root);
-      searchInp.addEventListener(
-        'input',
-        U.debounce(() => {
-          this.browse.query = searchInp.value;
-          this.browse.limit = 60;
-          this.renderDecks();
-          const nextInp = U.$('#word-search', root);
-          if (nextInp) {
-            nextInp.focus();
-            nextInp.setSelectionRange(nextInp.value.length, nextInp.value.length);
-          }
-        }, 220)
-      );
+      let composing = false;
+      const runFilter = U.debounce(() => {
+        this.browse.query = searchInp.value;
+        this.browse.limit = 60;
+        this.renderWordListOnly();
+      }, 140);
+      searchInp.addEventListener('compositionstart', () => { composing = true; });
+      searchInp.addEventListener('compositionend', () => { composing = false; runFilter(); });
+      searchInp.addEventListener('input', () => { if (!composing) runFilter(); });
 
       U.$('#word-status', root).addEventListener('change', (e) => {
         this.browse.status = e.target.value;
         this.browse.limit = 60;
-        this.renderDecks();
+        this.renderWordListOnly();
       });
 
       U.$$('#unit-chips .chip', root).forEach((ch) => {
         ch.addEventListener('click', () => {
           this.browse.unit = ch.dataset.u;
           this.browse.limit = 60;
-          this.renderDecks();
+          U.$$('#unit-chips .chip', root).forEach((x) => x.classList.toggle('active', x.dataset.u === this.browse.unit));
+          this.renderWordListOnly();
         });
       });
 
@@ -1586,30 +1973,11 @@
         this.openAddWordModal(targetDeckId);
       });
 
-      const cramFiltered = U.$('#btn-cram-filtered', root);
-      if (cramFiltered) {
-        cramFiltered.addEventListener('click', () => {
-          const ids = U.shuffle(filtered).slice(0, 40).map((c) => c.id);
-          this.startCram(ids, 'mix', '筛选词条突击');
-        });
-      }
-
-      const moreBtn = U.$('#btn-more-words', root);
-      if (moreBtn) {
-        moreBtn.addEventListener('click', () => {
-          this.browse.limit += 80;
-          this.renderDecks();
-        });
-      }
-
-      U.$$('[data-say]', root).forEach((b) => {
-        b.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.speak(b.dataset.say);
-        });
-      });
-      U.$$('.word-row[data-cid]', root).forEach((row) => {
-        row.addEventListener('click', () => this.openCardModal(row.dataset.cid, false));
+      U.$('#btn-cram-filtered', root).addEventListener('click', () => {
+        const filtered = this.getFilteredBrowseCards();
+        if (!filtered.length) return;
+        const ids = U.shuffle(filtered).slice(0, 40).map((c) => c.id);
+        this.startCram(ids, 'mix', '筛选词条突击');
       });
     },
 
@@ -1630,6 +1998,7 @@
               this.decks.set(deck.id, deck);
               this.browse.deckId = deck.id;
               this.settings.activeDeckId = deck.id;
+              this.settings.activeUnit = '';
               Promise.all([VT.db.put('decks', deck), this.saveSettings()]).then(() => {
                 U.toast('已创建词书「' + v + '」', 'ok');
                 this.render();
@@ -1671,7 +2040,7 @@
     async deleteDeck(id) {
       const deck = this.decks.get(id);
       if (!deck) return;
-      const cards = this.cardsInScope(id);
+      const cards = this.cardsInScope(id, '');
       const ok = await U.confirm(`确定删除词书「${deck.name}」及其中的 ${cards.length} 个单词与复习记录吗？此操作不可撤销。`, {
         title: '删除词书',
         okText: '确认删除',
@@ -1683,7 +2052,7 @@
       ids.forEach((cid) => this.cards.delete(cid));
       this.decks.delete(id);
       this.logs = this.logs.filter((l) => !idSet.has(l.cardId));
-      if (this.settings.activeDeckId === id) this.settings.activeDeckId = 'all';
+      if (this.settings.activeDeckId === id) { this.settings.activeDeckId = 'all'; this.settings.activeUnit = ''; }
       if (this.browse.deckId === id) this.browse.deckId = 'all';
       await Promise.all([
         VT.db.del('decks', id),
@@ -1698,7 +2067,7 @@
     exportDeckCSV(id) {
       const deck = this.decks.get(id);
       if (!deck) return;
-      const cards = this.cardsInScope(id);
+      const cards = this.cardsInScope(id, '');
       const csvCell = (s) => '"' + String(s == null ? '' : s).replace(/"/g, '""') + '"';
       const header = ['word', 'phonetic', 'pos', 'meaning', 'example', 'exampleCn', 'unit', 'note'].join(',');
       const rows = cards.map((c) =>
@@ -1721,13 +2090,13 @@
           </div>
           <div class="field-row">
             <div class="field"><label>英文单词 / 短语 *</label><input type="text" class="input" id="aw-word" placeholder="如：accomplish" /></div>
-            <div class="field"><label>音标（可留空自动补全）</label><input type="text" class="input" id="aw-phon" placeholder="如：/əˈkʌmplɪʃ/" /></div>
+            <div class="field"><label>音标（留空可自动补全）</label><input type="text" class="input" id="aw-phon" placeholder="如：/əˈkʌmplɪʃ/" /></div>
           </div>
           <div class="field-row">
             <div class="field"><label>词性</label><input type="text" class="input" id="aw-pos" placeholder="如：v." /></div>
             <div class="field"><label>所属单元</label><input type="text" class="input" id="aw-unit" placeholder="如：Unit 1" /></div>
           </div>
-          <div class="field"><label>中文释义（可留空尝试四六级词库补全）</label><input type="text" class="input" id="aw-mean" placeholder="如：完成；实现" /></div>
+          <div class="field"><label>中文释义（留空可尝试四六级词库补全）</label><input type="text" class="input" id="aw-mean" placeholder="如：完成；实现" /></div>
           <div class="field"><label>英文例句（可选）</label><input type="text" class="input" id="aw-ex" /></div>
           <div class="field"><label>例句中文（可选）</label><input type="text" class="input" id="aw-excn" /></div>
           <div class="field"><label>个人助记 / 词根笔记（可选）</label><textarea class="textarea" rows="2" id="aw-note"></textarea></div>
@@ -1804,7 +2173,7 @@
           <div class="field"><label>例句中文</label><input type="text" class="input sm" id="ec-excn" value="${U.esc(card.exampleCn)}" /></div>
           <div class="field"><label>个人助记 / 词根联想（顽固词强烈建议填写）</label><textarea class="textarea" rows="2" id="ec-note" placeholder="如：ac(去)+complish(填满) → 完成">${U.esc(card.note)}</textarea></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-            <button type="button" class="btn sm" id="ec-toggle-sus">${card.suspended ? '恢复学习' : '暂停此词'}</button>
+            <button type="button" class="btn sm" id="ec-toggle-sus">${card.suspended ? '恢复学习' : '暂停/斩掉此词'}</button>
             <button type="button" class="btn sm" id="ec-reset-mem">重置记忆进度</button>
             ${!fromStudy ? `<button type="button" class="btn danger sm" id="ec-del">删除单词</button>` : ''}
           </div>
@@ -1868,34 +2237,45 @@
     },
 
     /* ========================================================================
-       视图 3：手动上传词表（核心功能）
+       视图 3：手动上传词表（支持多文件批量上传、缺义筛查与自动分组）
        ======================================================================== */
     renderImport() {
       const root = U.$('#view-import');
       const imp = this.imp;
       const decks = Array.from(this.decks.values());
+      const scnt = this.sampleCount();
       const unitsFound = Array.from(new Set(imp.entries.map((e) => e.unit).filter(Boolean)));
+      const missingCount = imp.entries.filter((e) => !e.meaning).length;
+      const autoCount = imp.entries.filter((e) => e.autofilled).length;
+
+      const indexedEntries = imp.entries
+        .map((e, idx) => ({ e, idx }))
+        .filter(({ e }) => {
+          if (imp.filter === 'missing') return !e.meaning;
+          if (imp.filter === 'autofilled') return !!e.autofilled;
+          return true;
+        });
 
       root.innerHTML = `
         <div class="card">
           <div class="card-title-row">
             <div>
               <h2 class="card-title" style="font-size:17px">上传大学英语单词表</h2>
-              <div class="card-sub">本地解析，词表仅保存在你的设备中，不上传任何服务器</div>
+              <div class="card-sub">本地解析，支持一次选中多个单元文件，数据仅存于你的设备</div>
             </div>
           </div>
 
           <div class="seg-tabs">
-            <button type="button" class="seg-btn ${imp.mode === 'file' ? 'active' : ''}" data-imode="file">上传文件</button>
+            <button type="button" class="seg-btn ${imp.mode === 'file' ? 'active' : ''}" data-imode="file">上传文件（可多选）</button>
             <button type="button" class="seg-btn ${imp.mode === 'paste' ? 'active' : ''}" data-imode="paste">直接粘贴文本</button>
           </div>
 
           ${
             imp.mode === 'file'
               ? `<div class="dropzone" id="imp-dropzone" tabindex="0" role="button">
-                   <input type="file" id="imp-file" accept=".txt,.csv,.tsv,.md,.xlsx,.docx,.pdf" hidden />
+                   <input type="file" id="imp-file" accept=".txt,.csv,.tsv,.md,.xlsx,.docx,.pdf" multiple hidden />
                    <div class="dropzone-title">${imp.busy ? U.esc(imp.busyText || '正在解析文件…') : '点击选择单词表文件，或直接拖放到此处'}</div>
-                   <div class="dropzone-sub">手机端可直接选择微信/QQ保存的词表文档，自动识别多栏排版、表格列与 Unit 单元标题</div>
+                   <div class="dropzone-sub">支持同时多选 Unit1 / Unit2 等文件自动按文件名分单元；本页面按 Ctrl+V 也可直接粘贴文本</div>
                    <button type="button" class="btn primary" id="imp-pick-btn" ${imp.busy ? 'disabled' : ''}>选择文件</button>
                    <div class="format-badges">
                      <span class="format-badge">.xlsx Excel</span>
@@ -1915,7 +2295,7 @@
           }
 
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
-            <button type="button" class="btn soft sm" id="imp-sample">一键加载 30 词大学英语示例</button>
+            <button type="button" class="btn soft sm" id="imp-sample">一键加载大学英语示例（${scnt}词）</button>
             <button type="button" class="btn ghost sm" id="imp-dl-csv">下载 CSV 模板</button>
             <button type="button" class="btn ghost sm" id="imp-dl-txt">下载 TXT 模板</button>
           </div>
@@ -1931,17 +2311,20 @@
                        ${imp.dup ? `<span class="pill">合并去重 ${imp.dup}</span>` : ''}
                        ${imp.autofilled ? `<span class="pill review">自动补全 ${imp.autofilled} 词</span>` : ''}
                        ${unitsFound.length ? `<span class="pill accent">识别 ${unitsFound.length} 个单元</span>` : ''}
-                       ${imp.skipped.length ? `<button type="button" class="pill learn" id="imp-show-skipped" style="border:none;cursor:pointer">跳过 ${imp.skipped.length} 行（点击核对）</button>` : ''}
+                       ${imp.skipped.length ? `<button type="button" class="pill learn" id="imp-show-skipped" style="border:none;cursor:pointer">跳过 ${imp.skipped.length} 行（核对）</button>` : ''}
                      </div>
                    </div>
-                   <button type="button" class="btn ghost sm" id="imp-clear-preview">清空预览</button>
+                   <div style="display:flex;gap:6px;flex-wrap:wrap">
+                     ${imp.entries.length >= 20 ? `<button type="button" class="btn soft sm" id="imp-auto-chunk" title="把没有分单元的长词表按每 25 词切成 List 1 / List 2…">按每 25 词分组</button>` : ''}
+                     <button type="button" class="btn ghost sm" id="imp-clear-preview">清空</button>
+                   </div>
                  </div>
 
                  <div class="import-opts-grid">
                    <div class="field" style="margin:0">
                      <label>导入到哪本词书？</label>
                      <div style="display:flex;gap:8px">
-                       <select class="select sm" id="imp-deck-mode" style="width:120px;flex-shrink:0">
+                       <select class="select sm" id="imp-deck-mode" style="width:116px;flex-shrink:0">
                          <option value="new" ${imp.deckMode === 'new' ? 'selected' : ''}>新建词书</option>
                          ${decks.length ? `<option value="append" ${imp.deckMode === 'append' ? 'selected' : ''}>并入已有</option>` : ''}
                        </select>
@@ -1955,9 +2338,15 @@
                      </div>
                    </div>
                    <div style="display:flex;flex-direction:column;justify-content:center;gap:6px">
-                     <label class="check-row"><input type="checkbox" id="imp-opt-autofill" ${imp.autoFill ? 'checked' : ''} /> 自动补全缺失的音标和释义（内置 3800+ 四六级词库）</label>
+                     <label class="check-row"><input type="checkbox" id="imp-opt-autofill" ${imp.autoFill ? 'checked' : ''} /> 自动补全缺失音标与释义（内置 3800+ 四六级词库）</label>
                      <label class="check-row"><input type="checkbox" id="imp-opt-skipdup" ${imp.skipExisting ? 'checked' : ''} /> 跳过目标词书中已存在的重复单词</label>
                    </div>
+                 </div>
+
+                 <div class="chip-scroll" style="margin-bottom:10px" id="imp-filter-chips">
+                   <button type="button" class="chip ${imp.filter === 'all' ? 'active' : ''}" data-if="all">全部 (${imp.entries.length})</button>
+                   ${missingCount ? `<button type="button" class="chip ${imp.filter === 'missing' ? 'active' : ''}" data-if="missing">缺少释义 (${missingCount})</button>` : ''}
+                   ${autoCount ? `<button type="button" class="chip ${imp.filter === 'autofilled' ? 'active' : ''}" data-if="autofilled">已自动补全 (${autoCount})</button>` : ''}
                  </div>
 
                  <div class="preview-table-wrap">
@@ -1966,17 +2355,17 @@
                        <tr><th style="width:36px">#</th><th>单词</th><th>音标</th><th>词性</th><th>中文释义</th><th>单元</th><th style="width:38px"></th></tr>
                      </thead>
                      <tbody>
-                       ${imp.entries
+                       ${indexedEntries
                          .slice(0, imp.previewLimit)
                          .map(
-                           (e, i) => `<tr data-row="${i}">
-                             <td style="color:var(--ink-3)">${i + 1}</td>
+                           ({ e, idx }) => `<tr data-row="${idx}" class="${!e.meaning ? 'row-warn' : ''}">
+                             <td style="color:var(--ink-3)">${idx + 1}</td>
                              <td><input data-f="word" value="${U.esc(e.word)}" /></td>
                              <td><input data-f="phonetic" value="${U.esc(e.phonetic)}" style="font-family:var(--font-mono)" /></td>
                              <td><input data-f="pos" value="${U.esc(e.pos)}" style="min-width:48px" /></td>
-                             <td><input data-f="meaning" value="${U.esc(e.meaning)}" style="min-width:140px" /></td>
+                             <td><input data-f="meaning" value="${U.esc(e.meaning)}" placeholder="请补充释义…" style="min-width:140px" /></td>
                              <td><input data-f="unit" value="${U.esc(e.unit)}" style="min-width:68px" /></td>
-                             <td><button type="button" class="icon-btn" style="min-width:28px;height:28px" data-del-row="${i}" title="移除">✕</button></td>
+                             <td><button type="button" class="icon-btn" style="min-width:28px;height:28px" data-del-row="${idx}" title="移除">✕</button></td>
                            </tr>`
                          )
                          .join('')}
@@ -1984,8 +2373,8 @@
                    </table>
                  </div>
                  ${
-                   imp.entries.length > imp.previewLimit
-                     ? `<button type="button" class="btn ghost sm block" style="margin-top:8px" id="imp-more-rows">展开更多预览（还有 ${imp.entries.length - imp.previewLimit} 词）</button>`
+                   indexedEntries.length > imp.previewLimit
+                     ? `<button type="button" class="btn ghost sm block" style="margin-top:8px" id="imp-more-rows">展开更多预览（还有 ${indexedEntries.length - imp.previewLimit} 词）</button>`
                      : ''
                  }
 
@@ -1997,7 +2386,6 @@
         }
       `;
 
-      // 事件绑定
       U.$$('[data-imode]', root).forEach((b) => {
         b.addEventListener('click', () => {
           imp.mode = b.dataset.imode;
@@ -2009,20 +2397,19 @@
         const dz = U.$('#imp-dropzone', root);
         const fi = U.$('#imp-file', root);
         const pick = U.$('#imp-pick-btn', root);
-        const openPicker = (e) => { if (e) e.stopPropagation(); fi.click(); };
         dz.addEventListener('click', () => fi.click());
-        pick.addEventListener('click', openPicker);
+        pick.addEventListener('click', (e) => { e.stopPropagation(); fi.click(); });
         dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
         dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
         dz.addEventListener('drop', (e) => {
           e.preventDefault();
           dz.classList.remove('dragover');
-          if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-            this.handleImportFile(e.dataTransfer.files[0]);
+          if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+            this.handleImportFiles(Array.from(e.dataTransfer.files));
           }
         });
         fi.addEventListener('change', () => {
-          if (fi.files && fi.files[0]) this.handleImportFile(fi.files[0]);
+          if (fi.files && fi.files.length) this.handleImportFiles(Array.from(fi.files));
         });
       } else {
         const ta = U.$('#imp-paste', root);
@@ -2069,8 +2456,19 @@
           imp.skipped = [];
           imp.dup = 0;
           imp.autofilled = 0;
+          imp.filter = 'all';
           this.renderImport();
         });
+        const chunkBtn = U.$('#imp-auto-chunk', root);
+        if (chunkBtn) {
+          chunkBtn.addEventListener('click', () => {
+            imp.entries.forEach((e, i) => {
+              e.unit = 'List ' + (Math.floor(i / 25) + 1);
+            });
+            U.toast('已按每 25 词自动分为 ' + Math.ceil(imp.entries.length / 25) + ' 组', 'ok');
+            this.renderImport();
+          });
+        }
         const sk = U.$('#imp-show-skipped', root);
         if (sk) {
           sk.addEventListener('click', () => {
@@ -2082,6 +2480,13 @@
             });
           });
         }
+        U.$$('#imp-filter-chips .chip', root).forEach((ch) => {
+          ch.addEventListener('click', () => {
+            imp.filter = ch.dataset.if;
+            imp.previewLimit = 80;
+            this.renderImport();
+          });
+        });
         U.$('#imp-deck-mode', root).addEventListener('change', (e) => {
           imp.deckMode = e.target.value;
           if (imp.deckMode === 'append' && !imp.targetDeckId && decks[0]) imp.targetDeckId = decks[0].id;
@@ -2116,28 +2521,36 @@
           });
         });
         const more = U.$('#imp-more-rows', root);
-        if (more) {
-          more.addEventListener('click', () => { imp.previewLimit += 120; this.renderImport(); });
-        }
+        if (more) more.addEventListener('click', () => { imp.previewLimit += 120; this.renderImport(); });
         U.$('#imp-confirm-btn', root).addEventListener('click', () => this.commitImport());
       }
     },
 
-    async handleImportFile(file) {
+    async handleImportFiles(files) {
       const imp = this.imp;
       imp.busy = true;
-      imp.busyText = '正在读取 ' + file.name + '…';
-      this.renderImport();
+      const merged = { entries: [], skipped: [] };
+      const multi = files.length > 1;
       try {
-        const res = await VT.parser.parseFile(file, {
-          detectUnits: imp.detectUnits,
-          onProgress: (p, total) => {
-            imp.busyText = `正在解析 PDF 第 ${p} / ${total} 页…`;
-            const t = U.$('.dropzone-title');
-            if (t) t.textContent = imp.busyText;
-          },
-        });
-        await this.finishParsePreview(res, file.name.replace(/\.[^.]+$/, ''));
+        for (let fi = 0; fi < files.length; fi++) {
+          const file = files[fi];
+          const base = file.name.replace(/\.[^.]+$/, '');
+          imp.busyText = multi ? `正在读取 (${fi + 1}/${files.length}) ${file.name}…` : `正在读取 ${file.name}…`;
+          this.renderImport();
+          const res = await VT.parser.parseFile(file, {
+            detectUnits: imp.detectUnits,
+            unit: multi ? base : '',
+            onProgress: (p, total) => {
+              imp.busyText = `正在解析 ${file.name} 第 ${p} / ${total} 页…`;
+              const t = U.$('.dropzone-title');
+              if (t) t.textContent = imp.busyText;
+            },
+          });
+          merged.entries.push(...(res.entries || []));
+          merged.skipped.push(...(res.skipped || []));
+        }
+        const defaultName = multi ? `大学英语词表（${files.length} 个文件）` : files[0].name.replace(/\.[^.]+$/, '');
+        await this.finishParsePreview(merged, defaultName);
       } catch (err) {
         U.toast(err && err.message ? err.message : '文件解析失败', 'err', 4500);
       } finally {
@@ -2171,13 +2584,12 @@
         return;
       }
       let autofilled = 0;
-      if (imp.autoFill) {
-        autofilled = await VT.parser.autofill(d.entries);
-      }
+      if (imp.autoFill) autofilled = await VT.parser.autofill(d.entries);
       imp.entries = d.entries;
       imp.skipped = res.skipped || [];
       imp.dup = d.dup;
       imp.autofilled = autofilled;
+      imp.filter = 'all';
       imp.previewLimit = 80;
       if (!imp.deckName || imp.deckMode === 'new') imp.deckName = defaultName;
       U.toast(`成功识别 ${d.entries.length} 个单词` + (autofilled ? `（已自动补全 ${autofilled} 词）` : ''), 'ok');
@@ -2221,12 +2633,11 @@
         toAdd.push(card);
       });
 
-      if (!toAdd.length) {
-        return U.toast('所有单词均已存在于目标词书中', 'info');
-      }
+      if (!toAdd.length) return U.toast('所有单词均已存在于目标词书中', 'info');
 
       await VT.db.putMany('cards', toAdd);
       this.settings.activeDeckId = deck.id;
+      this.settings.activeUnit = '';
       this.browse.deckId = deck.id;
       await this.saveSettings();
 
@@ -2235,6 +2646,7 @@
       imp.pasteText = '';
       imp.dup = 0;
       imp.autofilled = 0;
+      imp.filter = 'all';
 
       U.toast(
         `已导入 ${toAdd.length} 词到「${deck.name}」` + (skippedExist ? `（跳过重复 ${skippedExist} 词）` : ''),
@@ -2268,7 +2680,16 @@
       const avgR = cntR ? Math.round((sumR / cntR) * 100) : 0;
       const streak = this.getStreak();
 
-      // 未来 14 天复习预测
+      let totAns = 0;
+      let totOk = 0;
+      let totMs = 0;
+      Object.values(this.daylog).forEach((l) => {
+        totAns += l.answers || 0;
+        totOk += l.correct || 0;
+        totMs += l.ms || 0;
+      });
+      const overallAcc = totAns ? Math.round((totOk / totAns) * 100) : 0;
+
       const forecast = [];
       for (let i = 0; i < 14; i++) {
         const day = today + i;
@@ -2280,12 +2701,18 @@
         forecast.push({ day, label: i === 0 ? '今天' : U.dayLabel(day), count: cnt });
       }
 
-      // 近 14 天学习量
       const history = [];
       for (let i = 13; i >= 0; i--) {
         const day = today - i;
         const l = this.daylog[day] || {};
-        history.push({ day, label: i === 0 ? '今天' : U.dayLabel(day), newCount: l.newCount || 0, reviews: l.reviews || 0 });
+        history.push({
+          day,
+          label: i === 0 ? '今' : U.weekday(day),
+          dateLabel: i === 0 ? '今天' : U.dayLabel(day),
+          newCount: l.newCount || 0,
+          reviews: l.reviews || 0,
+          answers: l.answers || 0,
+        });
       }
 
       const totalN = all.length || 1;
@@ -2293,8 +2720,26 @@
         <div class="kpi-grid">
           <div class="kpi-card"><div class="kpi-val">${learned.length} <span style="font-size:13px;font-weight:500;color:var(--ink-3)">/ ${all.length}</span></div><div class="kpi-lbl">已学词汇进度</div></div>
           <div class="kpi-card"><div class="kpi-val" style="color:var(--c-good)">${mastered.length}</div><div class="kpi-lbl">长期掌握 (S ≥ 21天)</div></div>
-          <div class="kpi-card"><div class="kpi-val" style="color:var(--accent-ink)">${cntR ? avgR + '%' : '—'}</div><div class="kpi-lbl">当前平均记忆保持率</div></div>
-          <div class="kpi-card"><div class="kpi-val" style="color:var(--c-hard)">${streak} 天</div><div class="kpi-lbl">连续科学打卡</div></div>
+          <div class="kpi-card"><div class="kpi-val" style="color:var(--accent-ink)">${cntR ? avgR + '%' : '—'}</div><div class="kpi-lbl">当前平均保持率</div></div>
+          <div class="kpi-card"><div class="kpi-val" style="color:var(--c-hard)">${totAns ? overallAcc + '%' : '—'}</div><div class="kpi-lbl">历史提取正确率${totMs ? ' · ' + U.fmtDuration(totMs) : ''}</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <h3 class="card-title">近 14 天打卡热力</h3>
+            <span class="streak-pill">连续 ${streak} 天</span>
+          </div>
+          <div class="streak-dots">
+            ${history
+              .map((h) => {
+                const lvl = h.answers >= 60 ? 'l3' : h.answers >= 20 ? 'l2' : h.answers > 0 ? 'l1' : '';
+                return `<div class="sdot-col" title="${h.dateLabel}：新学 ${h.newCount}，复习 ${h.reviews}，作答 ${h.answers} 次">
+                  <div class="sdot ${lvl} ${h.day === today ? 'today' : ''}"></div>
+                  <span class="sdot-lbl">${h.label}</span>
+                </div>`;
+              })
+              .join('')}
+          </div>
         </div>
 
         <div class="card">
@@ -2328,7 +2773,7 @@
             <h3 class="card-title">近 14 天学习足迹</h3>
             <span class="card-sub">新学 + 复习</span>
           </div>
-          <div class="chart-wrap">${this.svgBarChart(history, (d) => [{ v: d.reviews, color: 'var(--c-good)' }, { v: d.newCount, color: 'var(--c-new)' }])}</div>
+          <div class="chart-wrap">${this.svgBarChart(history.map((h) => ({ label: h.dateLabel, newCount: h.newCount, reviews: h.reviews })), (d) => [{ v: d.reviews, color: 'var(--c-good)' }, { v: d.newCount, color: 'var(--c-new)' }])}</div>
           <div class="chart-legend">
             <span class="legend-item"><span class="legend-dot" style="background:var(--c-new)"></span>新学单词</span>
             <span class="legend-item"><span class="legend-dot" style="background:var(--c-good)"></span>间隔复习</span>
@@ -2528,12 +2973,23 @@
             <div class="field">
               <label>目标记忆保持率（<span id="st-ret-val">${Math.round(s.retention * 100)}%</span>）</label>
               <input type="range" id="st-ret" min="80" max="95" step="1" value="${Math.round(s.retention * 100)}" style="width:100%" />
-              <div class="field-hint">推荐 90%；考前冲刺可调至 92%~95%（复习更密）</div>
+              <div class="field-hint">推荐 90%；考前冲刺可调至 92%~95%</div>
             </div>
             <div class="field">
               <label>并发新词组块（3~10）</label>
               <input type="number" class="input sm" id="st-batch" min="3" max="10" value="${s.batchSize}" />
               <div class="field-hint">工作记忆最佳容量为 5 个左右</div>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label>备考目标名称（可选）</label>
+              <input type="text" class="input sm" id="st-exname" value="${U.esc(s.examName)}" placeholder="如：大学英语期末考" />
+            </div>
+            <div class="field">
+              <label>目标考试日期（可选）</label>
+              <input type="date" class="input sm" id="st-exdate" value="${U.esc(s.examDate)}" />
             </div>
           </div>
 
@@ -2555,9 +3011,13 @@
             </div>
           </div>
 
-          <div class="field" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-            <label class="check-row" style="margin:0"><input type="checkbox" id="st-autospeak" ${s.autoSpeak ? 'checked' : ''} /> 出现单词时自动朗读发音</label>
-            <button type="button" class="btn soft sm" id="st-test-tts">测试发音</button>
+          <div class="field" style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+              <label class="check-row" style="margin:0"><input type="checkbox" id="st-autospeak" ${s.autoSpeak ? 'checked' : ''} /> 出现单词时自动朗读发音</label>
+              <button type="button" class="btn soft sm" id="st-test-tts">测试发音</button>
+            </div>
+            <label class="check-row"><input type="checkbox" id="st-autoadv" ${s.autoAdvance ? 'checked' : ''} /> 选择题 / 拼写答对后自动连跳下一题（答错始终停留解析）</label>
+            <label class="check-row"><input type="checkbox" id="st-sfx" ${s.soundEffects ? 'checked' : ''} /> 开启柔和答题反馈音效</label>
           </div>
 
           <div class="field">
@@ -2624,9 +3084,13 @@
               s.dailyReview = U.clamp(parseInt(U.$('#st-drev', m).value, 10) || 200, 10, 1000);
               s.retention = U.clamp((parseInt(U.$('#st-ret', m).value, 10) || 90) / 100, 0.75, 0.96);
               s.batchSize = U.clamp(parseInt(U.$('#st-batch', m).value, 10) || 5, 3, 10);
+              s.examName = U.$('#st-exname', m).value.trim();
+              s.examDate = U.$('#st-exdate', m).value.trim();
               s.accent = U.$('#st-accent', m).value;
               s.speechRate = parseFloat(U.$('#st-rate', m).value) || 0.9;
               s.autoSpeak = U.$('#st-autospeak', m).checked;
+              s.autoAdvance = U.$('#st-autoadv', m).checked;
+              s.soundEffects = U.$('#st-sfx', m).checked;
               const types = {};
               let anyOn = false;
               U.$$('[data-t]', m).forEach((cb) => {
@@ -2675,12 +3139,8 @@
         if (!ok) return;
         data.decks.forEach((d) => this.decks.set(d.id, d));
         data.cards.forEach((c) => this.cards.set(c.id, c));
-        if (data.daylog && typeof data.daylog === 'object') {
-          Object.assign(this.daylog, data.daylog);
-        }
-        if (data.settings && typeof data.settings === 'object') {
-          this.settings = Object.assign({}, this.settings, data.settings);
-        }
+        if (data.daylog && typeof data.daylog === 'object') Object.assign(this.daylog, data.daylog);
+        if (data.settings && typeof data.settings === 'object') this.settings = Object.assign({}, this.settings, data.settings);
         await Promise.all([
           VT.db.putMany('decks', data.decks),
           VT.db.putMany('cards', data.cards),
