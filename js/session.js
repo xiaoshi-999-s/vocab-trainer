@@ -92,8 +92,9 @@
     return s;
   }
   function meaningOverlap(m1, m2) {
-    const a = String(m1 || '').split(/[；;，,、\s]+/).map((x) => x.replace(/[的地得]$/, '')).filter((x) => x.length >= 2);
-    const b = new Set(String(m2 || '').split(/[；;，,、\s]+/).map((x) => x.replace(/[的地得]$/, '')).filter((x) => x.length >= 2));
+    const clean = (s) => String(s || '').replace(/\*\*/g, '');
+    const a = clean(m1).split(/[；;，,、\s]+/).map((x) => x.replace(/[的地得]$/, '')).filter((x) => x.length >= 2);
+    const b = new Set(clean(m2).split(/[；;，,、\s]+/).map((x) => x.replace(/[的地得]$/, '')).filter((x) => x.length >= 2));
     return a.some((x) => b.has(x));
   }
   function firstPos(p) { const m = /^[a-z]+/i.exec(String(p || '').trim()); return m ? m[0].toLowerCase().replace(/^vt|^vi/, 'v') : ''; }
