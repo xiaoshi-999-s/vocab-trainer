@@ -950,13 +950,14 @@ body.in-study .app-main { padding: 0; max-width: 680px; }
   padding: 12px 14px max(14px, env(safe-area-inset-bottom));
 }
 .rate-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+.rate-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .rate-btn {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 2px;
-  min-height: 56px;
+  min-height: 54px;
   padding: 8px 4px;
   border-radius: 12px;
   border: 1px solid var(--border-strong);
@@ -966,7 +967,7 @@ body.in-study .app-main { padding: 0; max-width: 680px; }
 }
 .rate-btn:hover { background: var(--bg-subtle); }
 .rate-btn:active { transform: scale(0.96); }
-.rate-btn strong { font-size: 14px; font-weight: 700; }
+.rate-btn strong { font-size: 14.5px; font-weight: 700; }
 .rate-btn span { font-size: 11px; color: var(--ink-3); text-align: center; line-height: 1.2; }
 .rate-btn.r3 {
   background: var(--accent);
@@ -975,6 +976,22 @@ body.in-study .app-main { padding: 0; max-width: 680px; }
 }
 .rate-btn.r3 span { color: var(--accent-fg); opacity: 0.78; }
 .rate-btn.r3:hover { background: var(--accent-hover); }
+
+/* 背后回忆遮罩样式（今日已学单词列表） */
+.blind-mask {
+  display: inline-block;
+  margin-top: 5px;
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-strong);
+  color: var(--ink-3);
+  font-size: 12.5px;
+  user-select: none;
+}
+.word-row.is-peeked .blind-mask { display: none; }
+.word-row.is-blind:not(.is-peeked) .wr-meaning-inner { display: none; }
+.word-row.is-peeked { border-color: var(--ink-1); }
 
 .dock-row { display: flex; gap: 8px; }
 .dock-row .btn { flex: 1; }

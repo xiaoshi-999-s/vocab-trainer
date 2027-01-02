@@ -1,20 +1,20 @@
 /* 词忆 · LexiMem Offline Service Worker (Network-First for App Shell) */
-const CACHE_NAME = 'leximem-v2.0.1';
+const CACHE_NAME = 'leximem-v3.0.0';
 const APP_SHELL = [
   './',
   './index.html',
   './manifest.json',
   './assets/icon.svg',
-  './css/style.css?v=2.0',
-  './js/util.js?v=2.0',
-  './js/fsrs.js?v=2.0',
-  './js/db.js?v=2.0',
-  './js/parser.js?v=2.0',
-  './js/session.js?v=2.0',
-  './js/data/sample.js?v=2.0',
-  './js/data/textbook.js?v=2.0',
+  './css/style.css?v=3.0',
+  './js/util.js?v=3.0',
+  './js/fsrs.js?v=3.0',
+  './js/db.js?v=3.0',
+  './js/parser.js?v=3.0',
+  './js/session.js?v=3.0',
+  './js/data/sample.js?v=3.0',
+  './js/data/textbook.js?v=3.0',
   './js/data/dict-cet.js',
-  './js/app.js?v=2.0',
+  './js/app.js?v=3.0',
   './vendor/jszip.min.js',
   './vendor/pdf.min.js',
   './vendor/pdf.worker.min.js'

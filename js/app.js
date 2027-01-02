@@ -1,5 +1,6 @@
 /* ============================================================================
-   词忆 · LexiMem v2.0 — 极简黑白 · 真人读音 · 丝滑切词 · 高频词义加粗
+   词忆 · LexiMem v3.0
+   极简黑白 · 真人读音 · 纯手动下一个 · 一步式科学回忆 · 每日40新词 · 科学二次学习 · 今日背后回忆列表
    ============================================================================ */
 (function () {
   'use strict';
@@ -9,19 +10,19 @@
   const Q = VT.quiz;
 
   const TEXTBOOK_SEED_KEY = 'textbook_seeded_2026_12_31';
+  const V3_PREFS_KEY = 'v3_prefs_migrated';
 
   const DEFAULT_SETTINGS = {
-    dailyNew: 20,
-    dailyReview: 200,
+    dailyNew: 40,       // 每日新词目标 40 个（不含复习）
+    dailyReview: 300,   // 二次复习独立配额
     retention: 0.9,
     maxInterval: 365,
-    batchSize: 5,
+    batchSize: 14,      // 并发词数拉大至 14，配合 8/16/28 间隔拉远再现距离
     dayStart: 4,
     leechThreshold: 5,
     accent: 'us',
     speechRate: 0.95,
     autoSpeak: true,
-    autoAdvance: true,
     soundEffects: true,
     examDate: '',
     examName: '',
@@ -42,7 +43,6 @@
     { id: '_fb8', word: 'anticipate', pos: 'v.', meaning: '**预期**；预料' },
   ];
 
-  /* ---------------- 零依赖柔和提示音 ---------------- */
   const sfx = {
     ctx: null,
     play(kind) {
@@ -67,11 +67,11 @@
           osc.stop(now + start + dur + 0.02);
         };
         if (kind === 'ok') {
-          tone(523.25, 0, 0.1, 0.05);
-          tone(659.25, 0.06, 0.13, 0.05);
+          tone(523.25, 0, 0.09, 0.045);
+          tone(659.25, 0.06, 0.12, 0.045);
         } else if (kind === 'wrong') {
-          tone(210, 0, 0.11, 0.045, 'triangle');
-          tone(180, 0.07, 0.14, 0.04, 'triangle');
+          tone(210, 0, 0.1, 0.04, 'triangle');
+          tone(180, 0.07, 0.13, 0.035, 'triangle');
         } else if (kind === 'done') {
           tone(523.25, 0, 0.11, 0.05);
           tone(659.25, 0.08, 0.11, 0.05);
@@ -93,8 +93,15 @@
     session: null,
     sessionTitle: '',
     studyUI: null,
-    _autoTimer: null,
     _transitioning: false,
+
+    // 「已学 & 今日背后回忆列表」状态
+    recall: {
+      dayKey: 'today', // 'today' | 'all' | number(dayIndex)
+      filter: 'all',   // 'all' | 'new' | 'review' | 'wrong'
+      blind: true,     // 默认遮住释义，方便背后回忆
+      peeked: new Set(),
+    },
 
     browse: {
       deckId: 'all',
@@ -123,16 +130,17 @@
       previewLimit: 80,
     },
 
-    /* ---------------- 初始化 & 自动载入教材词表 ---------------- */
+    /* ---------------- 初始化 ---------------- */
     async init() {
       try {
-        const [decks, cards, logs, savedSettings, savedDaylog, seeded] = await Promise.all([
+        const [decks, cards, logs, savedSettings, savedDaylog, seeded, v3Migrated] = await Promise.all([
           VT.db.getAll('decks'),
           VT.db.getAll('cards'),
           VT.db.getAll('logs'),
           VT.db.getKV('settings'),
           VT.db.getKV('daylog'),
           VT.db.getKV(TEXTBOOK_SEED_KEY),
+          VT.db.getKV(V3_PREFS_KEY),
         ]);
         decks.forEach((d) => this.decks.set(d.id, d));
         cards.forEach((c) => this.cards.set(c.id, c));
@@ -143,11 +151,17 @@
             types: Object.assign({}, DEFAULT_SETTINGS.types, savedSettings.types || {}),
           });
         }
-        // 兼容旧主题值 → 纯黑白（light / dark）
         const t = this.settings.theme;
         this.settings.theme = t === 'dark' || t === 'ink' ? 'dark' : 'light';
 
-        // 首次载入用户上传的 12 页教材印刷词表（358 词，按 Unit 1-7 分组）
+        // 一次性迁移 v3 学习参数：每日新词默认 40（不含复习）、拉大并发与再现间隔
+        if (!v3Migrated) {
+          if (!savedSettings || (savedSettings.dailyNew || 20) <= 20) this.settings.dailyNew = 40;
+          if (!savedSettings || (savedSettings.batchSize || 5) < 12) this.settings.batchSize = 14;
+          delete this.settings.autoAdvance;
+          await Promise.all([VT.db.setKV(V3_PREFS_KEY, true), this.saveSettings()]);
+        }
+
         if (!seeded && Array.isArray(window.VT_TEXTBOOK) && window.VT_TEXTBOOK.length) {
           await this.seedTextbookDeck(false);
         }
@@ -165,7 +179,7 @@
         this.registerSW();
       } catch (err) {
         console.error(err);
-        U.toast('本地数据库初始化失败：' + (err && err.message ? err.message : err), 'err', 5000);
+        U.toast('初始化失败：' + (err && err.message ? err.message : err), 'err', 5000);
       }
     },
 
@@ -189,7 +203,6 @@
           i
         )
       );
-      // 若之前已有同 ID 词书则清理其旧卡片
       const oldIds = [];
       for (const c of this.cards.values()) if (c.deckId === deck.id) oldIds.push(c.id);
       if (oldIds.length) {
@@ -216,10 +229,7 @@
       }
     },
 
-    syncFSRS() {
-      this.fsrs.setOptions({ retention: this.settings.retention, maxInterval: this.settings.maxInterval });
-    },
-
+    syncFSRS() { this.fsrs.setOptions({ retention: this.settings.retention, maxInterval: this.settings.maxInterval }); },
     today() { return U.dayIndex(Date.now(), this.settings.dayStart); },
     saveSettings() { this.syncFSRS(); return VT.db.setKV('settings', this.settings); },
     saveCard(card) { return VT.db.put('cards', card); },
@@ -262,7 +272,7 @@
       return pool.length >= 6 ? pool : pool.concat(FALLBACK_DISTRACTORS);
     },
 
-    /* ---------------- 黑白主题与导航 ---------------- */
+    /* ---------------- 主题与导航 ---------------- */
     applyTheme(theme, save) {
       const t = theme === 'dark' ? 'dark' : 'light';
       this.settings.theme = t;
@@ -274,10 +284,7 @@
       if (save !== false) this.saveSettings();
     },
 
-    toggleTheme() {
-      const next = this.settings.theme === 'dark' ? 'light' : 'dark';
-      this.applyTheme(next, true);
-    },
+    toggleTheme() { this.applyTheme(this.settings.theme === 'dark' ? 'light' : 'dark', true); },
 
     setTab(tab) {
       if (this.session) this.exitStudy();
@@ -290,17 +297,21 @@
     },
 
     updateBadges() {
-      const el = U.$('#nav-word-count');
-      if (el) el.textContent = String(this.cards.size);
+      const wc = U.$('#nav-word-count');
+      if (wc) wc.textContent = String(this.cards.size);
+      const lc = U.$('#nav-learned-count');
+      if (lc) {
+        let learned = 0;
+        for (const c of this.cards.values()) if (c.state !== 'new') learned++;
+        lc.textContent = String(learned);
+      }
     },
 
     bindGlobalEvents() {
       U.$('#brand-home').addEventListener('click', () => this.setTab('today'));
       U.$('#btn-theme').addEventListener('click', () => this.toggleTheme());
       U.$('#btn-settings').addEventListener('click', () => this.openSettings());
-      U.$$('.nav-pill, .tab-item').forEach((b) => {
-        b.addEventListener('click', () => this.setTab(b.dataset.tab));
-      });
+      U.$$('.nav-pill, .tab-item').forEach((b) => b.addEventListener('click', () => this.setTab(b.dataset.tab)));
       document.addEventListener('keydown', (e) => this.onKeyDown(e));
       document.addEventListener('paste', (e) => this.onGlobalPaste(e));
     },
@@ -323,12 +334,12 @@
       this.updateBadges();
       if (this.session) return this.renderStudy();
       if (this.tab === 'today') this.renderToday();
+      else if (this.tab === 'stats') this.renderStats();
       else if (this.tab === 'decks') this.renderDecks();
       else if (this.tab === 'import') this.renderImport();
-      else if (this.tab === 'stats') this.renderStats();
     },
 
-    /* ---------------- 数据辅助 ---------------- */
+    /* ---------------- 数据与范围辅助 ---------------- */
     cardsInScope(deckId, unitFilter) {
       const id = deckId != null ? deckId : this.settings.activeDeckId;
       const u = unitFilter !== undefined ? unitFilter : '';
@@ -365,6 +376,91 @@
       return s;
     },
 
+    /** 获取指定学习日（或全部已学）学过的单词列表（用于「已学 & 今日背后回忆」） */
+    getDayWordEntries(dayKey) {
+      const today = this.today();
+      if (dayKey === 'all') {
+        const out = [];
+        for (const c of this.cards.values()) {
+          if (c.state === 'new') continue;
+          out.push({
+            card: c,
+            isNew: c.firstSeenDay === today,
+            isReview: (c.reps || 0) > 1,
+            wrongCount: c.lapses || 0,
+            lastTs: c.last || c.createdAt || 0,
+          });
+        }
+        out.sort((a, b) => b.lastTs - a.lastTs);
+        return out;
+      }
+
+      const day = dayKey === 'today' ? today : Number(dayKey);
+      const map = new Map();
+      const ensure = (c) => {
+        let e = map.get(c.id);
+        if (!e) {
+          e = { card: c, isNew: false, isReview: false, wrongCount: 0, lastTs: 0 };
+          map.set(c.id, e);
+        }
+        return e;
+      };
+
+      for (const l of this.logs) {
+        if (l.day !== day) continue;
+        const c = this.cards.get(l.cardId);
+        if (!c) continue;
+        const e = ensure(c);
+        if (l.kind === 'intro') e.isNew = true;
+        else if (l.kind === 'review' || l.kind === 'secondary') e.isReview = true;
+        if (l.rating === 1) e.wrongCount++;
+        if ((l.ts || 0) > e.lastTs) e.lastTs = l.ts || 0;
+      }
+
+      for (const c of this.cards.values()) {
+        if (c.firstSeenDay === day) {
+          const e = ensure(c);
+          e.isNew = true;
+          if ((c.last || 0) > e.lastTs) e.lastTs = c.last || 0;
+        } else if (c.last && U.dayIndex(c.last, this.settings.dayStart) === day && c.state !== 'new') {
+          const e = ensure(c);
+          e.isReview = true;
+          if (c.last > e.lastTs) e.lastTs = c.last;
+        }
+      }
+
+      const list = Array.from(map.values());
+      list.sort((a, b) => b.lastTs - a.lastTs);
+      return list;
+    },
+
+    getStudiedDays() {
+      const today = this.today();
+      const set = new Set([today]);
+      for (const l of this.logs) if (l.day != null) set.add(l.day);
+      for (const c of this.cards.values()) {
+        if (c.firstSeenDay != null) set.add(c.firstSeenDay);
+        if (c.last && c.state !== 'new') set.add(U.dayIndex(c.last, this.settings.dayStart));
+      }
+      return Array.from(set).sort((a, b) => b - a).slice(0, 10);
+    },
+
+    /** 计算科学二次学习的薄弱度排序（最接近遗忘边缘、错误多、稳定度低的已学词优先） */
+    getWeakLearnedCards(deckId, unitFilter) {
+      const today = this.today();
+      const learned = this.cardsInScope(deckId, unitFilter).filter((c) => !c.suspended && c.state !== 'new');
+      return learned.sort((a, b) => {
+        const aDue = a.state === 'review' && a.dueDay != null && a.dueDay <= today ? 0 : 1;
+        const bDue = b.state === 'review' && b.dueDay != null && b.dueDay <= today ? 0 : 1;
+        if (aDue !== bDue) return aDue - bDue;
+        const ra = this.cardRetrievability(a, today);
+        const rb = this.cardRetrievability(b, today);
+        const sa = (ra != null ? ra : 0.85) - Math.min(0.35, (a.lapses || 0) * 0.08) + Math.min(0.25, (a.S || 0) / 80);
+        const sb = (rb != null ? rb : 0.85) - Math.min(0.35, (b.lapses || 0) * 0.08) + Math.min(0.25, (b.S || 0) / 80);
+        return sa - sb;
+      });
+    },
+
     computeTodayPlan(deckId, unitFilter) {
       const today = this.today();
       const useUnit = unitFilter !== undefined ? unitFilter : (deckId == null ? this.settings.activeUnit : '');
@@ -373,7 +469,9 @@
       const reviews = [];
       const news = [];
       let tomorrowDue = 0;
+      let learnedCount = 0;
       for (const c of scope) {
+        if (c.state !== 'new') learnedCount++;
         if (c.state === 'learning' || c.state === 'relearning') {
           if (c.dueDay == null || c.dueDay <= today) learning.push(c);
         } else if (c.state === 'review') {
@@ -383,23 +481,28 @@
           news.push(c);
         }
       }
-      reviews.sort((a, b) => (a.dueDay || 0) - (b.dueDay || 0) || (a.S || 0) - (b.S || 0));
+      // 到期复习词按可提取率 R 从低到高（最快要忘的优先复习！）
+      reviews.sort((a, b) => (this.cardRetrievability(a, today) || 0) - (this.cardRetrievability(b, today) || 0));
       news.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 
       const tlog = this.daylog[today] || { newCount: 0, reviews: 0, answers: 0, correct: 0, ms: 0 };
-      const remNewQuota = Math.max(0, (this.settings.dailyNew || 20) - (tlog.newCount || 0));
+      const dailyNewTarget = this.settings.dailyNew || 40;
+      // 每日新词目标严格独立于复习词数！
+      const remNewQuota = Math.max(0, dailyNewTarget - (tlog.newCount || 0));
       const plannedNew = news.slice(0, remNewQuota);
-      const plannedReviews = reviews.slice(0, Math.max(10, this.settings.dailyReview || 200));
+      const plannedReviews = reviews.slice(0, Math.max(20, this.settings.dailyReview || 300));
 
-      const estSec = plannedReviews.length * 10 + learning.length * 18 + plannedNew.length * 32;
+      const estSec = plannedReviews.length * 10 + learning.length * 16 + plannedNew.length * 26;
       const estMin = estSec > 0 ? Math.max(1, Math.round(estSec / 60)) : 0;
 
       return {
         totalScope: scope.length,
+        learnedCount,
         learning,
         reviews: plannedReviews,
         allDueReviews: reviews.length,
         newQueue: plannedNew,
+        dailyNewTarget,
         allNewCount: news.length,
         tomorrowDue,
         estMin,
@@ -451,7 +554,7 @@
     },
 
     /* ========================================================================
-       视图 1：极简今日学习
+       视图 1：极简今日学习（每日 40 新词独立于二次复习）
        ======================================================================== */
     renderToday() {
       const root = U.$('#view-today');
@@ -460,7 +563,7 @@
           <div class="card empty-state">
             <div class="empty-icon">Aa</div>
             <h2 class="empty-title">词忆</h2>
-            <p class="empty-desc">FSRS-5 间隔重复 · 真人读音 · 高频词义加粗。</p>
+            <p class="empty-desc">极简黑白 · 真人读音 · 每日 40 新词 · FSRS-5 科学二次学习。</p>
             <div class="empty-actions">
               <button type="button" class="btn primary lg" id="load-tb-btn">载入大学英语教材词表</button>
               <button type="button" class="btn lg" id="go-import-btn">上传其他词表</button>
@@ -482,11 +585,13 @@
       const plan = this.computeTodayPlan();
       const streak = this.getStreak();
       const today = this.today();
+      const todayEntries = this.getDayWordEntries('today');
       const totalTodayTask = plan.learning.length + plan.reviews.length + plan.newQueue.length;
-      const doneToday = (plan.todayLog.newCount || 0) + (plan.todayLog.reviews || 0);
-      const goalTotal = Math.max(1, doneToday + totalTodayTask);
-      const pct = Math.min(100, Math.round((doneToday / goalTotal) * 100));
-      const leeches = this.cardsInScope(this.settings.activeDeckId, this.settings.activeUnit).filter((c) => !c.suspended && (c.leech || (c.lapses || 0) >= 2));
+      const newDone = plan.todayLog.newCount || 0;
+      const revDone = plan.todayLog.reviews || 0;
+      const doneTotal = newDone + revDone;
+      const goalTotal = Math.max(1, doneTotal + totalTodayTask);
+      const pct = Math.min(100, Math.round((doneTotal / goalTotal) * 100));
       const exam = this.examStatus(plan.allNewCount);
 
       const r = 24;
@@ -530,6 +635,11 @@
            </div>`
         : '';
 
+      const startLabel =
+        plan.reviews.length > 0 && plan.newQueue.length > 0
+          ? `开始学习（新词 ${plan.newQueue.length} + 复习 ${plan.reviews.length}${plan.learning.length ? ' + 巩固 ' + plan.learning.length : ''}）`
+          : `开始学习（共 ${totalTodayTask} 词）`;
+
       root.innerHTML = `
         ${deckChipsHtml}
         ${unitChipsHtml}
@@ -540,8 +650,8 @@
             <div style="min-width:0;flex:1">
               <h2 class="hero-greeting">${activeDeck ? U.esc(activeDeck.name) : '全部词书'}${this.settings.activeUnit ? ' · ' + U.esc(this.settings.activeUnit) : ''}</h2>
               <div class="hero-meta">
-                ${U.dayLabel(today)} 周${U.weekday(today)} · 连续 ${streak} 天${plan.estMin ? ' · 约 ' + plan.estMin + ' 分钟' : ''}${plan.tomorrowDue ? ' · 明日待复 ' + plan.tomorrowDue : ''}
-                ${!exam ? ` · <button type="button" id="btn-set-exam" style="border:none;background:none;padding:0;color:var(--ink-1);font-weight:600;text-decoration:underline;cursor:pointer">考期目标</button>` : ''}
+                已学 ${plan.learnedCount}/${plan.totalScope} · 连续 ${streak} 天${plan.estMin ? ' · 约 ' + plan.estMin + ' 分钟' : ''}${plan.tomorrowDue ? ' · 明日待复 ' + plan.tomorrowDue : ''}
+                ${!exam ? ` · <button type="button" id="btn-set-exam" style="border:none;background:none;padding:0;color:var(--ink-1);font-weight:600;text-decoration:underline;cursor:pointer">考期</button>` : ''}
               </div>
             </div>
             <div class="hero-ring" title="今日完成度 ${pct}%">
@@ -555,34 +665,34 @@
 
           <div class="today-nums">
             <div class="today-num-box">
+              <div class="today-num-val">${plan.newQueue.length}</div>
+              <div class="today-num-lbl">待学新词 (${newDone}/${plan.dailyNewTarget})</div>
+            </div>
+            <div class="today-num-box">
               <div class="today-num-val">${plan.reviews.length}</div>
-              <div class="today-num-lbl">待复习</div>
+              <div class="today-num-lbl">待二次复习</div>
             </div>
             <div class="today-num-box">
               <div class="today-num-val">${plan.learning.length}</div>
               <div class="today-num-lbl">巩固中</div>
             </div>
-            <div class="today-num-box">
-              <div class="today-num-val">${plan.newQueue.length}</div>
-              <div class="today-num-lbl">今日新词</div>
-            </div>
           </div>
 
           ${
             totalTodayTask > 0
-              ? `<button type="button" class="btn primary lg block" id="btn-start-study">开始学习（${totalTodayTask} 词）</button>`
+              ? `<button type="button" class="btn primary lg block" id="btn-start-study">${startLabel}</button>`
               : `<div style="display:flex;flex-direction:column;gap:8px">
-                  <div class="feedback-banner good"><span>今日任务已完成</span></div>
+                  <div class="feedback-banner good"><span>今日 ${plan.dailyNewTarget} 新词与到期复习已全部完成</span></div>
                   <div class="dock-row">
-                    ${plan.allNewCount > 0 ? `<button type="button" class="btn primary" id="btn-extra-new">加学 10 词</button>` : ''}
-                    <button type="button" class="btn" id="btn-open-cram-done">单元突击</button>
+                    ${plan.allNewCount > 0 ? `<button type="button" class="btn primary" id="btn-extra-new">加学 10 新词</button>` : ''}
+                    <button type="button" class="btn" id="btn-sec-done">科学二次学习</button>
                   </div>
                 </div>`
           }
 
           <div class="today-progress-wrap">
             <div class="today-progress-head">
-              <span>今日已学：新词 ${plan.todayLog.newCount || 0} · 复习 ${plan.todayLog.reviews || 0}</span>
+              <span>今日新词 ${newDone}/${plan.dailyNewTarget}（不含复习） · 今日复习 ${revDone}</span>
               <span>剩余未学 ${plan.allNewCount}</span>
             </div>
             <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
@@ -590,17 +700,17 @@
         </div>
 
         <div class="minimal-actions">
+          <button type="button" class="minimal-act-btn" id="q-secondary">
+            <strong>二次学习</strong>
+            <span>${plan.reviews.length ? plan.reviews.length + ' 词到期复习' : plan.learnedCount ? '已学词科学强化' : '学后自动开启'}</span>
+          </button>
+          <button type="button" class="minimal-act-btn" id="q-today-list">
+            <strong>今日已学 (${todayEntries.length})</strong>
+            <span>遮义背后回忆</span>
+          </button>
           <button type="button" class="minimal-act-btn" id="q-cram">
             <strong>单元突击</strong>
-            <span>考前集中自测</span>
-          </button>
-          <button type="button" class="minimal-act-btn" id="q-spell">
-            <strong>拼写 / 听写</strong>
-            <span>主动输出强化</span>
-          </button>
-          <button type="button" class="minimal-act-btn" id="q-leech">
-            <strong>顽固错词</strong>
-            <span>${leeches.length ? leeches.length + ' 词待攻克' : '暂无顽固词'}</span>
+            <span>拼写 / 听写自测</span>
           </button>
         </div>
       `;
@@ -635,14 +745,78 @@
       if (startBtn) startBtn.addEventListener('click', () => this.startStudy(0));
       const extraBtn = U.$('#btn-extra-new', root);
       if (extraBtn) extraBtn.addEventListener('click', () => this.startStudy(10));
-      const cramDone = U.$('#btn-open-cram-done', root);
-      if (cramDone) cramDone.addEventListener('click', () => this.openCramModal());
+      const secDone = U.$('#btn-sec-done', root);
+      if (secDone) secDone.addEventListener('click', () => this.openSecondaryModal());
 
+      U.$('#q-secondary', root).addEventListener('click', () => this.openSecondaryModal());
+      U.$('#q-today-list', root).addEventListener('click', () => {
+        this.recall.dayKey = 'today';
+        this.recall.filter = 'all';
+        this.setTab('stats');
+      });
       U.$('#q-cram', root).addEventListener('click', () => this.openCramModal());
-      U.$('#q-spell', root).addEventListener('click', () => this.openCramModal('spell'));
-      U.$('#q-leech', root).addEventListener('click', () => {
-        if (!leeches.length) return U.toast('当前范围暂无顽固错词', 'info');
-        this.startCram(leeches.map((c) => c.id), 'mix', '顽固错词攻克');
+    },
+
+    /* ---------------- 科学二次学习弹窗 ---------------- */
+    openSecondaryModal() {
+      const plan = this.computeTodayPlan();
+      const todayEntries = this.getDayWordEntries('today');
+      const weakAll = this.getWeakLearnedCards(this.settings.activeDeckId, this.settings.activeUnit);
+      if (!weakAll.length && !todayEntries.length) {
+        return U.toast('还没有已学过的单词，先背完第一批新词吧', 'info');
+      }
+
+      U.modal({
+        title: '科学二次学习（已学词巩固）',
+        body: `
+          <p class="card-sub" style="margin-bottom:12px">针对已学过的单词按 FSRS 记忆保持率从低到高排序，采用主动回忆、形近词辨析与拼写进行二次强化，答错立即加入间隔重学。</p>
+          <div class="field">
+            <label>选择二次学习队列</label>
+            <select class="select sm" id="sec-mode">
+              ${plan.reviews.length ? `<option value="due">FSRS 到期复习词（${plan.reviews.length} 词，最接近遗忘边缘）</option>` : ''}
+              ${todayEntries.length ? `<option value="today">今天学过的词（${todayEntries.length} 词，适合睡前二次巩固）</option>` : ''}
+              <option value="weak">全部已学最易忘词（按遗忘风险排序，共 ${weakAll.length} 词）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>本轮词数</label>
+            <select class="select sm" id="sec-limit">
+              <option value="20">20 词</option>
+              <option value="40" selected>40 词</option>
+              <option value="80">80 词</option>
+              <option value="9999">全部</option>
+            </select>
+          </div>
+        `,
+        actions: [
+          { label: '取消', cls: 'ghost' },
+          {
+            label: '开始二次学习',
+            cls: 'primary',
+            onClick: (m) => {
+              const mode = U.$('#sec-mode', m).value;
+              const limit = parseInt(U.$('#sec-limit', m).value, 10) || 40;
+              if (mode === 'due') {
+                this.startSecondary(plan.reviews.slice(0, limit).map((c) => c.id), [], 'FSRS 二次复习');
+              } else if (mode === 'today') {
+                // 今日学过的词：答错过的优先，再按稳定度从低到高
+                const sorted = todayEntries
+                  .slice()
+                  .sort((a, b) => (b.wrongCount - a.wrongCount) || ((a.card.S || 0) - (b.card.S || 0)))
+                  .slice(0, limit)
+                  .map((e) => e.card.id);
+                this.startSecondary([], sorted, '今日所学二次巩固');
+              } else {
+                const today = this.today();
+                const picked = weakAll.slice(0, limit);
+                const dueIds = picked.filter((c) => c.state === 'review' && c.dueDay != null && c.dueDay <= today).map((c) => c.id);
+                const secIds = picked.filter((c) => !dueIds.includes(c.id)).map((c) => c.id);
+                this.startSecondary(dueIds, secIds, '已学薄弱词二次学习');
+              }
+              return true;
+            },
+          },
+        ],
       });
     },
 
@@ -678,7 +852,7 @@
       const units = this.sortUnits(Array.from(new Set(scope.map((c) => c.unit).filter(Boolean))));
       const defRange = this.settings.activeUnit ? 'unit:' + this.settings.activeUnit : 'all';
       U.modal({
-        title: '单元突击 / 自由强化',
+        title: '单元突击 / 专项测验',
         body: `
           <div class="field">
             <label>范围</label>
@@ -706,9 +880,9 @@
             <div class="field">
               <label>题量</label>
               <select class="select sm" id="cram-count">
-                <option value="15">15 词</option>
-                <option value="30" selected>30 词</option>
-                <option value="50">50 词</option>
+                <option value="20">20 词</option>
+                <option value="40" selected>40 词</option>
+                <option value="60">60 词</option>
                 <option value="9999">全部</option>
               </select>
             </div>
@@ -722,14 +896,14 @@
             onClick: (m) => {
               const range = U.$('#cram-range', m).value;
               const type = U.$('#cram-type', m).value;
-              const limit = parseInt(U.$('#cram-count', m).value, 10) || 30;
+              const limit = parseInt(U.$('#cram-count', m).value, 10) || 40;
               let list = scope;
               if (range === 'learned') list = scope.filter((c) => c.state !== 'new');
               else if (range === 'new') list = scope.filter((c) => c.state === 'new');
               else if (range === 'hard') list = scope.filter((c) => c.leech || c.lapses > 0 || (c.D || 0) >= 6.5);
               else if (range.startsWith('unit:')) list = scope.filter((c) => c.unit === range.slice(5));
               if (!list.length) { U.toast('该范围没有单词', 'warn'); return false; }
-              this.startCram(U.shuffle(list).slice(0, limit).map((c) => c.id), type, '考前突击');
+              this.startCram(U.shuffle(list).slice(0, limit).map((c) => c.id), type, '单元突击');
               return true;
             },
           },
@@ -738,40 +912,12 @@
     },
 
     /* ========================================================================
-       学习会话：丝滑双阶段切词动画 + 真人语音读音
+       学习会话：一步式科学回忆（先判断再核对）+ 纯手动下一个 + 丝滑切词动画
        ======================================================================== */
-    cancelAutoAdvance(quiet) {
-      if (this._autoTimer) {
-        clearTimeout(this._autoTimer);
-        this._autoTimer = null;
-        if (!quiet && this.studyUI && this.studyUI.autoPending) {
-          this.studyUI.autoPending = false;
-          this.studyUI.banner = { cls: 'good', text: '已暂停连跳，点击下方继续' };
-          this.renderStudy();
-        }
-      }
-    },
-
-    scheduleAutoAdvance(rating, ms) {
-      this.cancelAutoAdvance(true);
-      if (!this.settings.autoAdvance) return;
-      if (this.studyUI) this.studyUI.autoPending = true;
-      this._autoTimer = setTimeout(() => {
-        this._autoTimer = null;
-        if (this.session && this.studyUI && !this.studyUI.done && this.studyUI.autoPending) {
-          this.commitAnswer(rating);
-        }
-      }, ms || 850);
-    },
-
-    /** 丝滑切卡：当前卡片先平滑滑出，再渲染新卡弹簧滑入 */
     transitionCard(dir, fn) {
       if (this._transitioning) return;
       const cardEl = U.$('#study-card');
-      if (!cardEl) {
-        fn(dir);
-        return;
-      }
+      if (!cardEl) { fn(dir); return; }
       this._transitioning = true;
       cardEl.classList.remove('anim-enter-next', 'anim-enter-prev', 'anim-shake');
       cardEl.classList.add(dir === 'prev' ? 'anim-leave-prev' : 'anim-leave-next');
@@ -815,6 +961,19 @@
       this.enterStudyMode();
     },
 
+    startSecondary(reviewIds, secondaryIds, title) {
+      if ((!reviewIds || !reviewIds.length) && (!secondaryIds || !secondaryIds.length)) {
+        return U.toast('没有可二次学习的单词', 'info');
+      }
+      this.session = new VT.Session(this, {
+        mode: 'secondary',
+        reviewIds: (reviewIds || []).slice(),
+        secondaryIds: (secondaryIds || []).slice(),
+      });
+      this.sessionTitle = title || '科学二次学习';
+      this.enterStudyMode();
+    },
+
     startCram(cardIds, cramType, title) {
       if (!cardIds || !cardIds.length) return U.toast('没有可练习的单词', 'warn');
       this.session = new VT.Session(this, { mode: 'cram', cramType: cramType || 'mix', cramIds: cardIds.slice() });
@@ -823,7 +982,6 @@
     },
 
     enterStudyMode() {
-      this.cancelAutoAdvance(true);
       this._transitioning = false;
       document.body.classList.add('in-study');
       U.$$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-study'));
@@ -831,7 +989,6 @@
     },
 
     exitStudy() {
-      this.cancelAutoAdvance(true);
       this._transitioning = false;
       VT.tts.stop();
       this.session = null;
@@ -843,7 +1000,7 @@
 
     prefetchUpcomingAudio() {
       if (!this.session) return;
-      const nextIds = [this.session.newQ[0], this.session.reviewQ[0], this.session.cramQ[0]].filter(Boolean);
+      const nextIds = [this.session.newQ[0], this.session.reviewQ[0], this.session.secondaryQ[0], this.session.cramQ[0]].filter(Boolean);
       nextIds.slice(0, 2).forEach((id) => {
         const c = this.cards.get(id);
         if (c) VT.tts.prefetch(c.word, this.settings.accent);
@@ -851,7 +1008,6 @@
     },
 
     prepareNextCard(existingItem, enterDir) {
-      this.cancelAutoAdvance(true);
       if (!this.session) return;
       const it = existingItem || this.session.next();
       if (!it) {
@@ -888,7 +1044,6 @@
         spellResult: null,
         hintLevel: 0,
         pendingRating: null,
-        autoPending: false,
         banner: null,
         retypeDone: false,
         enterDir: enterDir || 'next',
@@ -945,14 +1100,47 @@
 
     suspendCurrentCard() {
       if (!this.session || !this.studyUI || !this.studyUI.card) return;
-      this.cancelAutoAdvance(true);
       const card = this.studyUI.card;
       card.suspended = true;
       this.saveCard(card);
       this.session._drop(card.id);
       this.session.current = null;
-      U.toast('已斩词：' + card.word, 'info', 1600);
+      U.toast('已斩词：' + card.word, 'info', 1400);
       this.transitionCard('next', () => this.prepareNextCard(null, 'next'));
+    },
+
+    /** 一步式科学回忆：直接先选「不认识 / 模糊 / 认识」，立即展开释义供核对，手动点「下一个」 */
+    judgeRecall(rating) {
+      const ui = this.studyUI;
+      if (!ui || ui.revealed) return;
+      ui.revealed = true;
+      ui.pendingRating = rating;
+      const it = ui.item;
+      const prev = this.session.preview() || {};
+
+      if (rating === 1) {
+        sfx.play('wrong');
+        ui.banner = { cls: 'again', text: '不认识 · 将在 8 词之后间隔巩固' };
+      } else if (rating === 2) {
+        sfx.play('ok');
+        const ivl = it.kind === 'review' && prev[2] ? ` · 预计 ${prev[2]}后复习` : ' · 稍后间隔巩固';
+        ui.banner = { cls: 'good', text: '模糊' + ivl + '（核对无误点下一个）' };
+      } else {
+        sfx.play('ok');
+        const ivl = it.kind === 'review' && prev[3] ? ` · 预计 ${prev[3]}后复习` : it.kind === 'intro' ? ' · 稍后拼写验证' : ' · 已巩固';
+        ui.banner = { cls: 'good', text: '认识' + ivl + '（想错了可点左侧纠正）' };
+      }
+      this.renderStudy();
+    },
+
+    correctToForgot() {
+      const ui = this.studyUI;
+      if (!ui || !ui.revealed) return;
+      ui.pendingRating = 1;
+      ui.justWrong = true;
+      sfx.play('wrong');
+      ui.banner = { cls: 'again', text: '已更正为不认识 · 稍后间隔重练' };
+      this.renderStudy();
     },
 
     renderStudy() {
@@ -962,15 +1150,15 @@
 
       const ui = this.studyUI;
       const card = ui.card;
+      const it = ui.item;
       const counts = this.session.counts();
       const pct = Math.round(this.session.progress() * 100);
       const qtype = ui.qtype;
       const activeEntry = this.session.active.find((a) => a.cardId === card.id);
       const today = this.today();
       const ret = this.cardRetrievability(card, today);
-      const canTapCardToFlip = !ui.revealed && (qtype === 'intro' || qtype === 'flip');
 
-      let cardAnimCls = canTapCardToFlip ? 'tappable ' : '';
+      let cardAnimCls = '';
       if (ui.enterDir === 'next') cardAnimCls += 'anim-enter-next ';
       else if (ui.enterDir === 'prev') cardAnimCls += 'anim-enter-prev ';
       if (ui.justWrong) cardAnimCls += 'anim-shake ';
@@ -989,22 +1177,28 @@
 
       const barsSvg = `<span class="voice-bars" aria-hidden="true"><i></i><i></i><i></i></span>`;
       const speakRow = (big) =>
-        `<button type="button" class="speak-btn ${big ? 'big' : ''}" data-act="speak" title="播放真人发音 (R)">
+        `<button type="button" class="speak-btn ${big ? 'big' : ''}" data-act="speak" title="播放发音 (R)">
            ${barsSvg}<span>${big ? '播放读音' : this.settings.accent === 'uk' ? '英' : '美'}</span>
          </button>
-         <button type="button" class="speak-btn" data-act="flip-accent" title="切换英音 / 美音">${this.settings.accent === 'uk' ? '切美音' : '切英音'}</button>` +
+         <button type="button" class="speak-btn" data-act="flip-accent">${this.settings.accent === 'uk' ? '切美音' : '切英音'}</button>` +
         (big ? `<button type="button" class="speak-btn" data-act="speak-slow">慢速</button>` : '');
+
+      const typeBadge =
+        it.kind === 'secondary'
+          ? '二次学习 · ' + (Q.TYPE_LABEL[qtype] || qtype)
+          : it.kind === 'review' && qtype === 'flip'
+          ? '二次复习'
+          : Q.TYPE_LABEL[qtype] || qtype;
 
       let bodyHtml = '';
       if (qtype === 'intro' || qtype === 'flip') {
         bodyHtml = `
           <div class="word-hero">
-            <div class="word-display">${U.esc(card.word)}${card.star ? '<span class="word-star" title="教材更高要求词汇">*</span>' : ''}</div>
+            <div class="word-display">${U.esc(card.word)}${card.star ? '<span class="word-star" title="更高要求">*</span>' : ''}</div>
             <div class="word-phon-row">
               ${card.phonetic ? `<span class="phonetic-text">${U.esc(card.phonetic)}</span>` : ''}
               ${speakRow(false)}
             </div>
-            ${!ui.revealed ? `<p class="card-sub" style="margin-top:16px">轻点卡片查看释义</p>` : ''}
           </div>`;
       } else if (qtype === 'ec') {
         bodyHtml = `
@@ -1043,14 +1237,7 @@
       if (ui.revealed) {
         revealHtml = `
           <div class="reveal-panel">
-            ${
-              ui.banner
-                ? `<div class="feedback-banner ${ui.banner.cls}" id="fb-banner">
-                     <span>${U.esc(ui.banner.text)}</span>
-                     ${ui.autoPending ? `<button type="button" class="btn ghost sm" style="min-height:24px;padding:0 8px;font-size:12px" data-act="pause-auto">停下看</button><div class="auto-bar-line" style="--auto-ms:850ms"></div>` : ''}
-                   </div>`
-                : ''
-            }
+            ${ui.banner ? `<div class="feedback-banner ${ui.banner.cls}"><span>${U.esc(ui.banner.text)}</span></div>` : ''}
             ${
               qtype !== 'ce' && qtype !== 'spell' && qtype !== 'cloze'
                 ? `<div class="reveal-meaning">
@@ -1079,13 +1266,9 @@
             }
             ${card.note ? `<div class="note-box"><strong>助记</strong>${U.esc(card.note)}</div>` : ''}
             <div class="mem-meta-row">
-              <span>${
-                card.S > 0
-                  ? `稳定度 ${U.fmtIvl(card.S)} · 难度 ${(card.D || 5).toFixed(1)}${ret != null ? ' · 保持率 ' + Math.round(ret * 100) + '%' : ''}`
-                  : '新词首次编码'
-              }</span>
+              <span>${card.S > 0 ? `稳定度 ${U.fmtIvl(card.S)}${ret != null ? ' · 保持率 ' + Math.round(ret * 100) + '%' : ''}` : '首次学习'}</span>
               <div style="display:flex;gap:4px">
-                <button type="button" class="btn ghost sm" style="min-height:26px;padding:0 8px" data-act="suspend-card">斩词</button>
+                <button type="button" class="btn ghost sm" style="min-height:26px;padding:0 8px" data-act="suspend-card">太熟斩词</button>
                 <button type="button" class="btn ghost sm" style="min-height:26px;padding:0 8px" data-act="edit-card">${card.note ? '编辑' : '+ 助记'}</button>
               </div>
             </div>
@@ -1106,7 +1289,6 @@
               <span>复 <b>${counts.review}</b></span>
             </div>
             <div class="study-tools">
-              <button type="button" class="mini-toggle ${this.settings.autoAdvance ? 'on' : ''}" id="study-auto-toggle" title="答对自动切换下一词">连跳</button>
               <button type="button" class="icon-btn" id="study-undo" title="撤销 (Z)" ${this.session.canUndo() ? '' : 'disabled'}>↩</button>
               <button type="button" class="icon-btn" id="study-edit" title="编辑词条">✎</button>
             </div>
@@ -1117,9 +1299,8 @@
             <div class="study-card ${cardAnimCls}" id="study-card">
               <div class="study-card-meta">
                 <div class="meta-left">
-                  <span class="pill outline">${U.esc(Q.TYPE_LABEL[qtype] || qtype)}</span>
+                  <span class="pill outline">${U.esc(typeBadge)}</span>
                   ${card.unit ? `<span class="pill">${U.esc(card.unit)}</span>` : ''}
-                  ${card.star ? `<span class="pill">更高要求</span>` : ''}
                   ${card.leech ? `<span class="pill solid">顽固词</span>` : ''}
                 </div>
                 ${stepHtml}
@@ -1134,34 +1315,11 @@
 
       U.$('#study-exit', root).addEventListener('click', () => this.exitStudy());
       U.$('#study-undo', root).addEventListener('click', () => this.doUndo());
-      U.$('#study-edit', root).addEventListener('click', () => { this.cancelAutoAdvance(); this.openCardModal(card.id, true); });
-      U.$('#study-auto-toggle', root).addEventListener('click', () => {
-        this.settings.autoAdvance = !this.settings.autoAdvance;
-        if (!this.settings.autoAdvance) this.cancelAutoAdvance();
-        this.saveSettings();
-        this.renderStudy();
-      });
+      U.$('#study-edit', root).addEventListener('click', () => this.openCardModal(card.id, true));
 
-      const studyCardEl = U.$('#study-card', root);
-      if (canTapCardToFlip) {
-        studyCardEl.addEventListener('click', (e) => {
-          if (e.target.closest('button, a, input, textarea')) return;
-          this.revealFlip();
-        });
-      } else if (ui.autoPending) {
-        studyCardEl.addEventListener('click', (e) => {
-          if (e.target.closest('[data-act="speak"], [data-act="speak-ex"], [data-act="flip-accent"]')) {
-            this.cancelAutoAdvance();
-            return;
-          }
-          if (!e.target.closest('button, input')) this.cancelAutoAdvance();
-        });
-      }
-
-      U.$$('[data-act="pause-auto"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.cancelAutoAdvance(); }));
       U.$$('[data-act="speak"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.word, false, b); }));
       U.$$('[data-act="speak-slow"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.word, true, b); }));
-      U.$$('[data-act="speak-ex"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.cancelAutoAdvance(); this.speak(card.example, false, b); }));
+      U.$$('[data-act="speak-ex"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.example, false, b); }));
       U.$$('[data-act="flip-accent"]', root).forEach((b) => {
         b.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -1172,18 +1330,18 @@
           this.speak(card.word, false, sp);
         });
       });
-      U.$$('[data-act="edit-card"]', root).forEach((b) => b.addEventListener('click', () => { this.cancelAutoAdvance(); this.openCardModal(card.id, true); }));
+      U.$$('[data-act="edit-card"]', root).forEach((b) => b.addEventListener('click', () => this.openCardModal(card.id, true)));
       U.$$('[data-act="suspend-card"]', root).forEach((b) => b.addEventListener('click', () => this.suspendCurrentCard()));
 
+      U.$$('[data-judge]', root).forEach((b) => b.addEventListener('click', () => this.judgeRecall(parseInt(b.dataset.judge, 10))));
       U.$$('.choice-btn', root).forEach((b) => b.addEventListener('click', () => this.handleChoice(parseInt(b.dataset.idx, 10))));
-      U.$$('.rate-btn', root).forEach((b) => b.addEventListener('click', () => this.commitAnswer(parseInt(b.dataset.rate, 10))));
 
-      const revealBtn = U.$('#btn-reveal', root);
-      if (revealBtn) revealBtn.addEventListener('click', () => this.revealFlip());
       const giveUpBtn = U.$('#btn-giveup', root);
       if (giveUpBtn) giveUpBtn.addEventListener('click', () => this.giveUpQuiz());
       const nextBtn = U.$('#btn-next-card', root);
       if (nextBtn) nextBtn.addEventListener('click', () => this.commitAnswer(ui.pendingRating || 3));
+      const wrongBtn = U.$('#btn-correct-wrong', root);
+      if (wrongBtn) wrongBtn.addEventListener('click', () => this.correctToForgot());
       const markHardBtn = U.$('#btn-mark-hard', root);
       if (markHardBtn) markHardBtn.addEventListener('click', () => this.commitAnswer(2));
       const retryBtn = U.$('#btn-retry-spell', root);
@@ -1280,7 +1438,7 @@
         promptHtml = `
           <div class="word-hero">
             <div class="word-phon-row">${speakRow(true)}</div>
-            <p class="card-sub" style="margin-top:10px">${ui.hintLevel >= 1 ? (card.pos ? U.esc(card.pos) + ' ' : '') + U.richMeaning(card.meaning, 30) : '听真人发音，拼写出完整单词'}</p>
+            <p class="card-sub" style="margin-top:10px">${ui.hintLevel >= 1 ? (card.pos ? U.esc(card.pos) + ' ' : '') + U.richMeaning(card.meaning, 30) : '听发音，拼写出完整单词'}</p>
           </div>`;
       } else if (qtype === 'cloze' && ui.cloze) {
         const c = ui.cloze;
@@ -1316,11 +1474,11 @@
         .join('');
       const verdictText =
         res.verdict === 'correct'
-          ? '拼写完全正确'
+          ? '拼写正确'
           : res.verdict === 'almost'
-          ? '仅差 1 个字母'
+          ? '仅差 1 字母'
           : res.typed
-          ? '拼写有误（反白为漏拼或错拼字母）'
+          ? '拼写有误（反白为漏拼/错拼）'
           : '正确答案';
 
       const retypeHtml =
@@ -1346,26 +1504,25 @@
     renderStudyDockHtml(ui) {
       const qtype = ui.qtype;
       const it = ui.item;
+
+      // 一步式回忆（intro / flip）：直接 3 选，不设中间查词步骤；揭示后手动点下一个
       if (qtype === 'intro' || qtype === 'flip') {
         if (!ui.revealed) {
-          return `<button type="button" class="btn primary lg block" id="btn-reveal">查看释义<span class="kbd desktop-kbd" style="color:inherit;border-color:currentColor;opacity:0.5">Space</span></button>`;
-        }
-        if (it.kind === 'intro') {
+          const prev = it.kind === 'review' ? this.session.preview() || {} : {};
           return `
-            <div class="rate-grid">
-              <button type="button" class="rate-btn r1" data-rate="1"><strong>不认识</strong><span>3步巩固</span></button>
-              <button type="button" class="rate-btn r2" data-rate="2"><strong>有印象</strong><span>2步巩固</span></button>
-              <button type="button" class="rate-btn r3" data-rate="3"><strong>认识</strong><span>拼写验证</span></button>
-              <button type="button" class="rate-btn r4" data-rate="4"><strong>太熟了</strong><span>直接排期</span></button>
+            <div class="rate-grid-3">
+              <button type="button" class="rate-btn" data-judge="1"><strong>不认识</strong><span>${it.kind === 'review' ? '重新巩固' : '间隔强化'}</span></button>
+              <button type="button" class="rate-btn" data-judge="2"><strong>模糊</strong><span>${prev[2] || '加深记忆'}</span></button>
+              <button type="button" class="rate-btn r3" data-judge="3"><strong>认识</strong><span>${prev[3] || '检验释义'}</span></button>
             </div>`;
         }
-        const prev = this.session.preview() || {};
+        if (ui.pendingRating === 1) {
+          return `<button type="button" class="btn primary lg block" id="btn-next-card">下一个 →<span class="kbd desktop-kbd" style="color:inherit;border-color:currentColor;opacity:0.5">Space</span></button>`;
+        }
         return `
-          <div class="rate-grid">
-            <button type="button" class="rate-btn r1" data-rate="1"><strong>重来</strong><span>${U.esc(prev[1] || '重学')}</span></button>
-            <button type="button" class="rate-btn r2" data-rate="2"><strong>困难</strong><span>${U.esc(prev[2] || '')}</span></button>
-            <button type="button" class="rate-btn r3" data-rate="3"><strong>良好</strong><span>${U.esc(prev[3] || '')}</span></button>
-            <button type="button" class="rate-btn r4" data-rate="4"><strong>简单</strong><span>${U.esc(prev[4] || '')}</span></button>
+          <div class="dock-row">
+            <button type="button" class="btn" id="btn-correct-wrong" style="flex:0 0 32%">记错了</button>
+            <button type="button" class="btn primary lg" id="btn-next-card">下一个 →</button>
           </div>`;
       }
 
@@ -1374,7 +1531,7 @@
         if (ui.pendingRating === 1) return `<button type="button" class="btn primary lg block" id="btn-next-card">下一个 →</button>`;
         return `
           <div class="dock-row">
-            <button type="button" class="btn" id="btn-mark-hard" style="flex:0 0 34%">有点勉强</button>
+            <button type="button" class="btn" id="btn-mark-hard" style="flex:0 0 32%">有点勉强</button>
             <button type="button" class="btn primary lg" id="btn-next-card">下一个 →</button>
           </div>`;
       }
@@ -1382,7 +1539,7 @@
       if (!ui.revealed) {
         return `
           <div class="dock-row">
-            <button type="button" class="btn ghost" id="btn-giveup" style="flex:0 0 34%">看答案</button>
+            <button type="button" class="btn ghost" id="btn-giveup" style="flex:0 0 32%">看答案</button>
             <button type="submit" form="spell-form" class="btn primary lg">检查拼写</button>
           </div>`;
       }
@@ -1390,21 +1547,15 @@
         return `
           <div class="dock-row">
             <button type="button" class="btn" id="btn-retry-spell">重拼</button>
-            <button type="button" class="btn primary lg" id="btn-next-card">记作困难 →</button>
+            <button type="button" class="btn primary lg" id="btn-next-card">记作模糊，下一个 →</button>
           </div>`;
       }
       if (ui.pendingRating === 1) return `<button type="button" class="btn primary lg block" id="btn-next-card">下一个 →</button>`;
       return `
         <div class="dock-row">
-          <button type="button" class="btn" id="btn-mark-hard" style="flex:0 0 34%">有点勉强</button>
+          <button type="button" class="btn" id="btn-mark-hard" style="flex:0 0 32%">有点勉强</button>
           <button type="button" class="btn primary lg" id="btn-next-card">下一个 →</button>
         </div>`;
-    },
-
-    revealFlip() {
-      if (!this.studyUI || this.studyUI.revealed) return;
-      this.studyUI.revealed = true;
-      this.renderStudy();
     },
 
     handleChoice(idx) {
@@ -1415,13 +1566,12 @@
       const picked = ui.options[idx];
       if (picked.correct) {
         ui.pendingRating = 3;
-        ui.banner = { cls: 'good', text: this.settings.autoAdvance ? '正确 · 即将切换下一个' : '正确' };
+        ui.banner = { cls: 'good', text: '正确' };
         sfx.play('ok');
-        if (this.settings.autoAdvance) this.scheduleAutoAdvance(3, 850);
       } else {
         ui.pendingRating = 1;
         ui.justWrong = true;
-        ui.banner = { cls: 'again', text: '答错了 · 稍后再次巩固' };
+        ui.banner = { cls: 'again', text: '答错了 · 将在 6 词后再次强化' };
         sfx.play('wrong');
       }
       this.renderStudy();
@@ -1444,18 +1594,17 @@
         const rating = ui.hintLevel >= 2 ? 2 : 3;
         ui.pendingRating = rating;
         sfx.play('ok');
-        ui.banner = { cls: 'good', text: rating === 2 ? '借助提示拼对 · 记作困难' : this.settings.autoAdvance ? '拼写正确 · 即将切换下一个' : '拼写正确' };
-        if (rating === 3 && this.settings.autoAdvance) this.scheduleAutoAdvance(3, 850);
+        ui.banner = { cls: 'good', text: rating === 2 ? '借助提示拼对 · 记作模糊' : '拼写正确' };
       } else if (chk.verdict === 'almost') {
         ui.pendingRating = 2;
         ui.justWrong = true;
         sfx.play('wrong');
-        ui.banner = { cls: 'again', text: '仅差 1 字母 · 可重拼或记作困难' };
+        ui.banner = { cls: 'again', text: '仅差 1 字母 · 可重拼或点下一个' };
       } else {
         ui.pendingRating = 1;
         ui.justWrong = true;
         sfx.play('wrong');
-        ui.banner = { cls: 'again', text: '拼写有误 · 稍后安排重练' };
+        ui.banner = { cls: 'again', text: '拼写有误 · 将在 6 词后再次强化' };
       }
       this.renderStudy();
       if (this.settings.autoSpeak) {
@@ -1475,7 +1624,7 @@
         const target = ui.cloze ? ui.cloze.answer : ui.card.word;
         ui.spellResult = { verdict: 'wrong', dist: target.length, target, typed: '' };
       }
-      ui.banner = { cls: 'again', text: '已加入稍后巩固队列' };
+      ui.banner = { cls: 'again', text: '已加入稍后间隔巩固' };
       this.renderStudy();
       if (this.settings.autoSpeak) {
         const sp = U.$('#view-study [data-act="speak"]');
@@ -1484,24 +1633,20 @@
     },
 
     commitAnswer(rating) {
-      this.cancelAutoAdvance(true);
       if (!this.session || !this.studyUI || !this.studyUI.item || this._transitioning) return;
       const ms = Date.now() - (this.studyUI.item.shownAt || Date.now());
       const res = this.session.answer({ rating, ms });
       if (res) {
-        if (res.leech) U.toast('已标记顽固词：' + res.card.word, 'warn', 2400);
-        else if (res.graduated && res.interval != null) U.toast(res.card.word + ' · ' + U.fmtIvl(res.interval) + '后复习', 'ok', 1300);
+        if (res.leech) U.toast('已标记顽固词：' + res.card.word, 'warn', 2200);
+        else if (res.graduated && res.interval != null) U.toast(res.card.word + ' · ' + U.fmtIvl(res.interval) + '后复习', 'ok', 1200);
       }
       this.transitionCard('next', () => this.prepareNextCard(null, 'next'));
     },
 
     doUndo() {
-      this.cancelAutoAdvance(true);
       if (!this.session || !this.session.canUndo() || this._transitioning) return;
       const prev = this.session.undo();
-      if (prev) {
-        this.transitionCard('prev', () => this.prepareNextCard(prev, 'prev'));
-      }
+      if (prev) this.transitionCard('prev', () => this.prepareNextCard(prev, 'prev'));
     },
 
     renderStudySummary(root) {
@@ -1522,9 +1667,9 @@
                 <h2 class="empty-title">本轮学习完成</h2>
               </div>
               <div class="summary-grid">
+                <div class="summary-kpi"><strong>${st.newCount} / ${st.reviewCount}</strong><span>本轮新学 / 复习</span></div>
+                <div class="summary-kpi"><strong>${acc}%</strong><span>提取正确率</span></div>
                 <div class="summary-kpi"><strong>${st.answers}</strong><span>作答次数</span></div>
-                <div class="summary-kpi"><strong>${acc}%</strong><span>正确率</span></div>
-                <div class="summary-kpi"><strong>${st.newCount} / ${st.reviewCount}</strong><span>新学 / 复习</span></div>
                 <div class="summary-kpi"><strong>${U.fmtDuration(st.ms)}</strong><span>用时</span></div>
               </div>
               ${
@@ -1532,7 +1677,7 @@
                   ? `<div>
                        <div class="card-title-row" style="margin-bottom:8px">
                          <h4 class="card-title" style="font-size:14px">本轮错词（${mistakes.length}）</h4>
-                         <button type="button" class="btn soft sm" id="sum-drill-mistakes">再练一遍</button>
+                         <button type="button" class="btn soft sm" id="sum-drill-mistakes">二次强化</button>
                        </div>
                        <div class="word-list">
                          ${mistakes
@@ -1549,14 +1694,23 @@
                      </div>`
                   : ''
               }
-              <button type="button" class="btn primary lg block" id="sum-home">返回</button>
+              <div class="dock-row">
+                <button type="button" class="btn" id="sum-recall">看今日回忆列表</button>
+                <button type="button" class="btn primary lg" id="sum-home">返回</button>
+              </div>
             </div>
           </div>
         </div>`;
       U.$('#sum-back', root).addEventListener('click', () => this.exitStudy());
       U.$('#sum-home', root).addEventListener('click', () => this.exitStudy());
+      U.$('#sum-recall', root).addEventListener('click', () => {
+        this.recall.dayKey = 'today';
+        this.recall.filter = 'all';
+        this.tab = 'stats';
+        this.exitStudy();
+      });
       const drill = U.$('#sum-drill-mistakes', root);
-      if (drill) drill.addEventListener('click', () => this.startCram(mistakes.map((c) => c.id), 'mix', '错词强化'));
+      if (drill) drill.addEventListener('click', () => this.startSecondary([], mistakes.map((c) => c.id), '本轮错词二次强化'));
       U.$$('.word-row[data-cid]', root).forEach((r) => r.addEventListener('click', () => this.openCardModal(r.dataset.cid, false)));
     },
 
@@ -1580,19 +1734,270 @@
       if ((e.key === 'z' || e.key === 'Z') && !e.ctrlKey && !e.metaKey) { e.preventDefault(); this.doUndo(); return; }
       if (e.key === ' ' || e.key === 'Enter') {
         e.preventDefault();
-        if (!ui.revealed && (ui.qtype === 'intro' || ui.qtype === 'flip')) this.revealFlip();
-        else if (ui.revealed && ui.pendingRating != null) this.commitAnswer(ui.pendingRating);
+        if (ui.revealed && ui.pendingRating != null) this.commitAnswer(ui.pendingRating);
         return;
       }
       if (/^[1-4]$/.test(e.key)) {
         const n = parseInt(e.key, 10);
-        if (!ui.revealed && (ui.qtype === 'ec' || ui.qtype === 'ce' || ui.qtype === 'listen')) { e.preventDefault(); this.handleChoice(n - 1); }
-        else if (ui.revealed && (ui.qtype === 'intro' || ui.qtype === 'flip')) { e.preventDefault(); this.commitAnswer(n); }
+        if (!ui.revealed && (ui.qtype === 'intro' || ui.qtype === 'flip') && n <= 3) {
+          e.preventDefault();
+          this.judgeRecall(n);
+        } else if (!ui.revealed && (ui.qtype === 'ec' || ui.qtype === 'ce' || ui.qtype === 'listen')) {
+          e.preventDefault();
+          this.handleChoice(n - 1);
+        }
       }
     },
 
     /* ========================================================================
-       视图 2：词库（中文输入法零抖动搜索 + 高频词义加粗 + 真人点击朗读）
+       视图 2（第二标签页）：已学总览 & 当天学过的单词列表（背后回忆模式）+ FSRS 曲线
+       ======================================================================== */
+    renderStats() {
+      const root = U.$('#view-stats');
+      const today = this.today();
+      const all = Array.from(this.cards.values());
+      const learned = all.filter((c) => c.state !== 'new');
+      const mastered = all.filter((c) => c.state === 'review' && (c.S || 0) >= 21);
+      const reviewing = all.filter((c) => c.state === 'review' && (c.S || 0) < 21);
+      const learning = all.filter((c) => c.state === 'learning' || c.state === 'relearning');
+      const tlog = this.daylog[today] || { newCount: 0, reviews: 0, answers: 0, correct: 0 };
+
+      const studiedDays = this.getStudiedDays();
+      if (this.recall.dayKey !== 'today' && this.recall.dayKey !== 'all' && !studiedDays.includes(Number(this.recall.dayKey))) {
+        this.recall.dayKey = 'today';
+      }
+
+      const rawDayEntries = this.getDayWordEntries(this.recall.dayKey);
+      const dayEntries = rawDayEntries.filter((e) => {
+        if (this.recall.filter === 'new') return e.isNew;
+        if (this.recall.filter === 'review') return e.isReview;
+        if (this.recall.filter === 'wrong') return e.wrongCount > 0;
+        return true;
+      });
+
+      const dayChipsHtml =
+        studiedDays
+          .slice(0, 6)
+          .map((d) => {
+            const key = d === today ? 'today' : String(d);
+            const active = String(this.recall.dayKey) === key;
+            const lbl = d === today ? '今天' : d === today - 1 ? '昨天' : U.dayLabel(d);
+            const cnt = this.getDayWordEntries(key).length;
+            return `<button type="button" class="chip ${active ? 'active' : ''}" data-rday="${key}">${lbl} <span class="chip-dot">${cnt}</span></button>`;
+          })
+          .join('') +
+        `<button type="button" class="chip ${this.recall.dayKey === 'all' ? 'active' : ''}" data-rday="all">全部已学 <span class="chip-dot">${learned.length}</span></button>`;
+
+      const barsSvg = `<span class="voice-bars" aria-hidden="true"><i></i><i></i><i></i></span>`;
+      const recallRowsHtml = dayEntries.length
+        ? `<div class="word-list" id="recall-word-list">
+            ${dayEntries
+              .map(({ card: c, isNew, isReview, wrongCount }) => {
+                const isPeeked = !this.recall.blind || this.recall.peeked.has(c.id);
+                return `
+                  <div class="word-row ${this.recall.blind ? 'is-blind' : ''} ${isPeeked ? 'is-peeked' : ''}" data-rcid="${U.esc(c.id)}">
+                    <div class="wr-main">
+                      <div class="wr-top">
+                        <span class="wr-word">${U.esc(c.word)}${c.star ? '<span style="color:var(--ink-3);font-weight:400;margin-left:2px">*</span>' : ''}</span>
+                        ${c.phonetic ? `<span class="wr-phon">${U.esc(c.phonetic)}</span>` : ''}
+                      </div>
+                      <div class="blind-mask">轻点回忆释义</div>
+                      <div class="wr-meaning-inner">
+                        <div class="wr-meaning">${c.pos ? `<span class="pos-tag">${U.esc(c.pos)}</span>` : ''}${U.richMeaning(c.meaning)}</div>
+                        ${c.enDef ? `<div class="card-sub" style="margin-top:3px;font-family:var(--font-en)">${U.esc(c.enDef)}</div>` : ''}
+                      </div>
+                      <div class="wr-tags">
+                        ${c.unit ? `<span class="pill">${U.esc(c.unit)}</span>` : ''}
+                        ${isNew ? `<span class="pill outline">新学</span>` : ''}
+                        ${isReview ? `<span class="pill">二次学习</span>` : ''}
+                        ${wrongCount > 0 ? `<span class="pill solid">错 ${wrongCount}</span>` : ''}
+                      </div>
+                    </div>
+                    <div class="wr-right">
+                      <button type="button" class="speak-btn" style="padding:4px 9px;font-size:11.5px" data-rsay="${U.esc(c.word)}" title="朗读">${barsSvg}</button>
+                    </div>
+                  </div>`;
+              })
+              .join('')}
+          </div>`
+        : `<div class="empty-state" style="padding:22px 0"><p class="card-sub">${this.recall.dayKey === 'today' ? '今天还没有学完的单词，先去「学习」背几个词吧。' : '该筛选条件下暂无已学单词。'}</p></div>`;
+
+      // 未来 14 天复习负荷预测 & 14 天打卡
+      const forecast = [];
+      for (let i = 0; i < 14; i++) {
+        const day = today + i;
+        let cnt = 0;
+        for (const c of all) {
+          if (c.suspended || c.state === 'new') continue;
+          if (i === 0 ? c.dueDay == null || c.dueDay <= today : c.dueDay === day) cnt++;
+        }
+        forecast.push({ day, label: i === 0 ? '今天' : U.dayLabel(day), count: cnt });
+      }
+      const history = [];
+      for (let i = 13; i >= 0; i--) {
+        const day = today - i;
+        const l = this.daylog[day] || {};
+        history.push({ day, label: i === 0 ? '今' : U.weekday(day), dateLabel: i === 0 ? '今天' : U.dayLabel(day), answers: l.answers || 0 });
+      }
+
+      const streak = this.getStreak();
+      const totalN = all.length || 1;
+
+      root.innerHTML = `
+        <div class="kpi-grid">
+          <div class="kpi-card"><div class="kpi-val">${learned.length} <span style="font-size:13px;font-weight:400;color:var(--ink-3)">/ ${all.length}</span></div><div class="kpi-lbl">累计已学单词</div></div>
+          <div class="kpi-card"><div class="kpi-val">${tlog.newCount || 0} <span style="font-size:13px;font-weight:400;color:var(--ink-3)">/ ${this.settings.dailyNew || 40}</span></div><div class="kpi-lbl">今日新学（不含复习）</div></div>
+          <div class="kpi-card"><div class="kpi-val">${tlog.reviews || 0}</div><div class="kpi-lbl">今日二次学习</div></div>
+          <div class="kpi-card"><div class="kpi-val">${mastered.length}</div><div class="kpi-lbl">长期掌握 (S≥21天)</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row" style="flex-wrap:wrap">
+            <div>
+              <h2 class="card-title" style="font-size:16px">已学单词 · 背后回忆清单</h2>
+              <div class="card-sub">开启「遮住释义」看英文自测，轻点任意词条核对释义</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn ${this.recall.blind ? 'primary' : ''} sm" id="btn-toggle-blind">${this.recall.blind ? '遮住释义：开' : '显示全部'}</button>
+              ${dayEntries.length ? `<button type="button" class="btn soft sm" id="btn-sec-this-list">二次学习这 ${dayEntries.length} 词</button>` : ''}
+            </div>
+          </div>
+
+          <div class="chip-scroll" style="margin-bottom:8px" id="recall-day-chips">${dayChipsHtml}</div>
+          <div class="chip-scroll" style="margin-bottom:12px" id="recall-filter-chips">
+            <button type="button" class="chip ${this.recall.filter === 'all' ? 'active' : ''}" data-rf="all">全部 ${rawDayEntries.length}</button>
+            <button type="button" class="chip ${this.recall.filter === 'new' ? 'active' : ''}" data-rf="new">新学 ${rawDayEntries.filter((e) => e.isNew).length}</button>
+            <button type="button" class="chip ${this.recall.filter === 'review' ? 'active' : ''}" data-rf="review">复习 ${rawDayEntries.filter((e) => e.isReview).length}</button>
+            <button type="button" class="chip ${this.recall.filter === 'wrong' ? 'active' : ''}" data-rf="wrong">错词 ${rawDayEntries.filter((e) => e.wrongCount > 0).length}</button>
+          </div>
+
+          ${recallRowsHtml}
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <h3 class="card-title">近 14 天打卡与记忆分布</h3>
+            <span class="pill outline">连续 ${streak} 天</span>
+          </div>
+          <div class="streak-dots" style="margin-bottom:14px">
+            ${history.map((h) => {
+              const lvl = h.answers >= 60 ? 'l3' : h.answers >= 20 ? 'l2' : h.answers > 0 ? 'l1' : '';
+              return `<div class="sdot-col" title="${h.dateLabel}：作答 ${h.answers} 次"><div class="sdot ${lvl} ${h.day === today ? 'today' : ''}"></div><span class="sdot-lbl">${h.label}</span></div>`;
+            }).join('')}
+          </div>
+          <div class="mastery-bar" style="height:7px">
+            <div class="mb-mastered" style="width:${(mastered.length / totalN) * 100}%"></div>
+            <div class="mb-review" style="width:${(reviewing.length / totalN) * 100}%"></div>
+            <div class="mb-learn" style="width:${(learning.length / totalN) * 100}%"></div>
+          </div>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-dot" style="background:var(--chart-1)"></span>掌握 ${mastered.length}</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--chart-2)"></span>复习 ${reviewing.length}</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--chart-3)"></span>巩固 ${learning.length}</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--bg-hover)"></span>未学 ${all.length - learned.length}</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row"><h3 class="card-title">未来 14 天 FSRS 二次复习预测</h3><span class="card-sub">目标保持率 ${Math.round(this.settings.retention * 100)}%</span></div>
+          <div class="chart-wrap">${this.svgBarChart(forecast, (d) => [{ v: d.count, color: d.day === today ? 'var(--chart-1)' : 'var(--chart-2)' }])}</div>
+        </div>
+      `;
+
+      U.$('#btn-toggle-blind', root).addEventListener('click', () => {
+        this.recall.blind = !this.recall.blind;
+        this.recall.peeked.clear();
+        this.renderStats();
+      });
+
+      const secListBtn = U.$('#btn-sec-this-list', root);
+      if (secListBtn) {
+        secListBtn.addEventListener('click', () => {
+          const ids = dayEntries.map((e) => e.card.id);
+          this.startSecondary([], ids, '回忆清单二次学习');
+        });
+      }
+
+      U.$$('#recall-day-chips .chip', root).forEach((ch) => {
+        ch.addEventListener('click', () => {
+          this.recall.dayKey = ch.dataset.rday;
+          this.recall.peeked.clear();
+          this.renderStats();
+        });
+      });
+      U.$$('#recall-filter-chips .chip', root).forEach((ch) => {
+        ch.addEventListener('click', () => {
+          this.recall.filter = ch.dataset.rf;
+          this.renderStats();
+        });
+      });
+
+      U.$$('[data-rsay]', root).forEach((b) => {
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.speak(b.dataset.rsay, false, b);
+        });
+      });
+
+      U.$$('.word-row[data-rcid]', root).forEach((row) => {
+        row.addEventListener('click', () => {
+          const cid = row.dataset.rcid;
+          if (this.recall.blind) {
+            if (this.recall.peeked.has(cid)) {
+              this.recall.peeked.delete(cid);
+              row.classList.remove('is-peeked');
+            } else {
+              this.recall.peeked.add(cid);
+              row.classList.add('is-peeked');
+            }
+          } else {
+            this.openCardModal(cid, false);
+          }
+        });
+      });
+    },
+
+    svgBarChart(items, seriesFn) {
+      const W = 560; const H = 148; const padL = 28; const padR = 10; const padT = 16; const padB = 24;
+      const plotW = W - padL - padR; const plotH = H - padT - padB;
+      const totals = items.map((d) => seriesFn(d).reduce((s, x) => s + x.v, 0));
+      const maxV = Math.max(5, ...totals);
+      const step = plotW / items.length;
+      const bw = Math.max(10, step * 0.54);
+
+      const gridLines = [0, 0.5, 1]
+        .map((r) => {
+          const y = padT + plotH * (1 - r);
+          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${r === 0 ? '' : '3 3'}" />
+                  <text x="${padL - 5}" y="${y + 4}" text-anchor="end" font-size="10" fill="var(--ink-3)">${Math.round(maxV * r)}</text>`;
+        })
+        .join('');
+
+      const bars = items
+        .map((d, i) => {
+          const cx = padL + step * (i + 0.5);
+          let yBottom = padT + plotH;
+          let tot = 0;
+          const rects = seriesFn(d)
+            .map((sg) => {
+              if (!sg.v) return '';
+              tot += sg.v;
+              const h = (sg.v / maxV) * plotH;
+              yBottom -= h;
+              return `<rect x="${cx - bw / 2}" y="${yBottom}" width="${bw}" height="${Math.max(2, h)}" rx="2.5" fill="${sg.color}" />`;
+            })
+            .join('');
+          const lbl = i % 2 === 0 || i === items.length - 1 ? `<text x="${cx}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--ink-3)">${U.esc(d.label)}</text>` : '';
+          const topVal = tot > 0 ? `<text x="${cx}" y="${Math.max(11, yBottom - 4)}" text-anchor="middle" font-size="9.5" fill="var(--ink-2)">${tot}</text>` : '';
+          return rects + topVal + lbl;
+        })
+        .join('');
+
+      return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img">${gridLines}${bars}</svg>`;
+    },
+
+    /* ========================================================================
+       视图 3：词库
        ======================================================================== */
     getFilteredBrowseCards() {
       const today = this.today();
@@ -1679,10 +2084,7 @@
       const moreBtn = U.$('#btn-more-words', box);
       if (moreBtn) moreBtn.addEventListener('click', () => { this.browse.limit += 80; this.renderWordListOnly(); });
       U.$$('[data-say]', box).forEach((b) => {
-        b.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.speak(b.dataset.say, false, b);
-        });
+        b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(b.dataset.say, false, b); });
       });
       U.$$('.word-row[data-cid]', box).forEach((row) => row.addEventListener('click', () => this.openCardModal(row.dataset.cid, false)));
     },
@@ -2068,7 +2470,7 @@
     },
 
     /* ========================================================================
-       视图 3：上传词表
+       视图 4：上传词表
        ======================================================================== */
     renderImport() {
       const root = U.$('#view-import');
@@ -2111,7 +2513,7 @@
                    </div>
                  </div>`
               : `<div>
-                   <textarea class="textarea" rows="7" id="imp-paste" placeholder="粘贴单词表，每行一个单词（支持含音标/词性/释义，或纯英文词自动补全）…">${U.esc(imp.pasteText)}</textarea>
+                   <textarea class="textarea" rows="7" id="imp-paste" placeholder="粘贴单词表，每行一个单词…">${U.esc(imp.pasteText)}</textarea>
                    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
                      <button type="button" class="btn primary" id="imp-parse-paste" ${imp.busy ? 'disabled' : ''}>解析</button>
                    </div>
@@ -2348,198 +2750,6 @@
     },
 
     /* ========================================================================
-       视图 4：极简黑白统计
-       ======================================================================== */
-    renderStats() {
-      const root = U.$('#view-stats');
-      const today = this.today();
-      const all = Array.from(this.cards.values());
-      const learned = all.filter((c) => c.state !== 'new');
-      const mastered = all.filter((c) => c.state === 'review' && (c.S || 0) >= 21);
-      const reviewing = all.filter((c) => c.state === 'review' && (c.S || 0) < 21);
-      const learning = all.filter((c) => c.state === 'learning' || c.state === 'relearning');
-      const leeches = all.filter((c) => c.leech || (c.lapses || 0) >= 2).sort((a, b) => (b.lapses || 0) - (a.lapses || 0));
-
-      let sumR = 0; let cntR = 0;
-      for (const c of all) if (c.S > 0 && !c.suspended) { sumR += this.cardRetrievability(c, today); cntR++; }
-      const avgR = cntR ? Math.round((sumR / cntR) * 100) : 0;
-      const streak = this.getStreak();
-
-      let totAns = 0; let totOk = 0;
-      Object.values(this.daylog).forEach((l) => { totAns += l.answers || 0; totOk += l.correct || 0; });
-      const overallAcc = totAns ? Math.round((totOk / totAns) * 100) : 0;
-
-      const forecast = [];
-      for (let i = 0; i < 14; i++) {
-        const day = today + i;
-        let cnt = 0;
-        for (const c of all) {
-          if (c.suspended || c.state === 'new') continue;
-          if (i === 0 ? c.dueDay == null || c.dueDay <= today : c.dueDay === day) cnt++;
-        }
-        forecast.push({ day, label: i === 0 ? '今天' : U.dayLabel(day), count: cnt });
-      }
-
-      const history = [];
-      for (let i = 13; i >= 0; i--) {
-        const day = today - i;
-        const l = this.daylog[day] || {};
-        history.push({ day, label: i === 0 ? '今' : U.weekday(day), dateLabel: i === 0 ? '今天' : U.dayLabel(day), newCount: l.newCount || 0, reviews: l.reviews || 0, answers: l.answers || 0 });
-      }
-
-      const totalN = all.length || 1;
-      root.innerHTML = `
-        <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-val">${learned.length} <span style="font-size:13px;font-weight:400;color:var(--ink-3)">/ ${all.length}</span></div><div class="kpi-lbl">已学词汇</div></div>
-          <div class="kpi-card"><div class="kpi-val">${mastered.length}</div><div class="kpi-lbl">长期掌握</div></div>
-          <div class="kpi-card"><div class="kpi-val">${cntR ? avgR + '%' : '—'}</div><div class="kpi-lbl">记忆保持率</div></div>
-          <div class="kpi-card"><div class="kpi-val">${totAns ? overallAcc + '%' : '—'}</div><div class="kpi-lbl">提取正确率</div></div>
-        </div>
-
-        <div class="card">
-          <div class="card-title-row">
-            <h3 class="card-title">近 14 天打卡</h3>
-            <span class="pill outline">连续 ${streak} 天</span>
-          </div>
-          <div class="streak-dots">
-            ${history.map((h) => {
-              const lvl = h.answers >= 60 ? 'l3' : h.answers >= 20 ? 'l2' : h.answers > 0 ? 'l1' : '';
-              return `<div class="sdot-col" title="${h.dateLabel}：作答 ${h.answers} 次"><div class="sdot ${lvl} ${h.day === today ? 'today' : ''}"></div><span class="sdot-lbl">${h.label}</span></div>`;
-            }).join('')}
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-title-row"><h3 class="card-title">记忆分布</h3><span class="card-sub">${all.length} 词</span></div>
-          <div class="mastery-bar" style="height:8px">
-            <div class="mb-mastered" style="width:${(mastered.length / totalN) * 100}%"></div>
-            <div class="mb-review" style="width:${(reviewing.length / totalN) * 100}%"></div>
-            <div class="mb-learn" style="width:${(learning.length / totalN) * 100}%"></div>
-          </div>
-          <div class="chart-legend">
-            <span class="legend-item"><span class="legend-dot" style="background:var(--chart-1)"></span>掌握 ${mastered.length}</span>
-            <span class="legend-item"><span class="legend-dot" style="background:var(--chart-2)"></span>复习 ${reviewing.length}</span>
-            <span class="legend-item"><span class="legend-dot" style="background:var(--chart-3)"></span>巩固 ${learning.length}</span>
-            <span class="legend-item"><span class="legend-dot" style="background:var(--bg-hover)"></span>未学 ${all.length - learned.length}</span>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-title-row"><h3 class="card-title">未来 14 天复习预测</h3><span class="card-sub">FSRS-5</span></div>
-          <div class="chart-wrap">${this.svgBarChart(forecast, (d) => [{ v: d.count, color: d.day === today ? 'var(--chart-1)' : 'var(--chart-2)' }])}</div>
-        </div>
-
-        <div class="card">
-          <div class="card-title-row"><h3 class="card-title">FSRS-5 遗忘曲线</h3><span class="card-sub">目标 ${Math.round(this.settings.retention * 100)}%</span></div>
-          <div class="chart-wrap">${this.svgForgettingCurve()}</div>
-        </div>
-
-        ${
-          leeches.length
-            ? `<div class="card">
-                 <div class="card-title-row">
-                   <h3 class="card-title">顽固词（${leeches.length}）</h3>
-                   <button type="button" class="btn soft sm" id="stats-drill-leeches">专项攻克</button>
-                 </div>
-                 <div class="word-list">
-                   ${leeches.slice(0, 10).map((c) => `<div class="word-row" data-cid="${U.esc(c.id)}">
-                     <div class="wr-main">
-                       <div class="wr-top"><span class="wr-word">${U.esc(c.word)}</span><span class="wr-phon">${U.esc(c.phonetic)}</span></div>
-                       <div class="wr-meaning">${c.pos ? `<span class="pos-tag">${U.esc(c.pos)}</span>` : ''}${U.richMeaning(c.meaning)}</div>
-                     </div>
-                     <span class="pill solid">错 ${c.lapses || 0}</span>
-                   </div>`).join('')}
-                 </div>
-               </div>`
-            : ''
-        }`;
-
-      const drill = U.$('#stats-drill-leeches', root);
-      if (drill) drill.addEventListener('click', () => this.startCram(leeches.slice(0, 30).map((c) => c.id), 'mix', '顽固词攻克'));
-      U.$$('.word-row[data-cid]', root).forEach((r) => r.addEventListener('click', () => this.openCardModal(r.dataset.cid, false)));
-    },
-
-    svgBarChart(items, seriesFn) {
-      const W = 560; const H = 148; const padL = 28; const padR = 10; const padT = 16; const padB = 24;
-      const plotW = W - padL - padR; const plotH = H - padT - padB;
-      const totals = items.map((d) => seriesFn(d).reduce((s, x) => s + x.v, 0));
-      const maxV = Math.max(5, ...totals);
-      const step = plotW / items.length;
-      const bw = Math.max(10, step * 0.54);
-
-      const gridLines = [0, 0.5, 1]
-        .map((r) => {
-          const y = padT + plotH * (1 - r);
-          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${r === 0 ? '' : '3 3'}" />
-                  <text x="${padL - 5}" y="${y + 4}" text-anchor="end" font-size="10" fill="var(--ink-3)">${Math.round(maxV * r)}</text>`;
-        })
-        .join('');
-
-      const bars = items
-        .map((d, i) => {
-          const cx = padL + step * (i + 0.5);
-          let yBottom = padT + plotH;
-          let tot = 0;
-          const rects = seriesFn(d)
-            .map((sg) => {
-              if (!sg.v) return '';
-              tot += sg.v;
-              const h = (sg.v / maxV) * plotH;
-              yBottom -= h;
-              return `<rect x="${cx - bw / 2}" y="${yBottom}" width="${bw}" height="${Math.max(2, h)}" rx="2.5" fill="${sg.color}" />`;
-            })
-            .join('');
-          const lbl = i % 2 === 0 || i === items.length - 1 ? `<text x="${cx}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--ink-3)">${U.esc(d.label)}</text>` : '';
-          const topVal = tot > 0 ? `<text x="${cx}" y="${Math.max(11, yBottom - 4)}" text-anchor="middle" font-size="9.5" fill="var(--ink-2)">${tot}</text>` : '';
-          return rects + topVal + lbl;
-        })
-        .join('');
-
-      return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img">${gridLines}${bars}</svg>`;
-    },
-
-    svgForgettingCurve() {
-      const W = 560; const H = 158; const padL = 36; const padR = 16; const padT = 14; const padB = 24;
-      const plotW = W - padL - padR; const plotH = H - padT - padB;
-      const maxDays = 45;
-      const curves = [
-        { S: 1, color: 'var(--chart-4)', dash: '4 3', label: 'S=1天' },
-        { S: 5, color: 'var(--chart-3)', dash: '', label: 'S=5天' },
-        { S: 18, color: 'var(--chart-2)', dash: '', label: 'S=18天' },
-        { S: 60, color: 'var(--chart-1)', dash: '', label: 'S=60天' },
-      ];
-      const retY = padT + plotH * (1 - this.settings.retention);
-      const grid = [0.5, 0.75, 1]
-        .map((r) => {
-          const y = padT + plotH * (1 - r);
-          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />
-                  <text x="${padL - 5}" y="${y + 4}" text-anchor="end" font-size="10" fill="var(--ink-3)">${Math.round(r * 100)}%</text>`;
-        })
-        .join('');
-      const xTicks = [0, 7, 15, 30, 45]
-        .map((t) => `<text x="${padL + (t / maxDays) * plotW}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--ink-3)">${t}天</text>`)
-        .join('');
-      const lines = curves
-        .map((c) => {
-          const pts = [];
-          for (let t = 0; t <= maxDays; t += 1) {
-            const R = this.fsrs.retrievability(t, c.S);
-            pts.push(`${(padL + (t / maxDays) * plotW).toFixed(1)},${(padT + plotH * (1 - Math.max(0.35, R))).toFixed(1)}`);
-          }
-          return `<polyline fill="none" stroke="${c.color}" stroke-width="2" stroke-dasharray="${c.dash}" stroke-linecap="round" points="${pts.join(' ')}" />`;
-        })
-        .join('');
-
-      return `
-        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img">
-          ${grid}${xTicks}
-          <line x1="${padL}" y1="${retY}" x2="${W - padR}" y2="${retY}" stroke="var(--ink-1)" stroke-width="1.2" stroke-dasharray="4 4" />
-          ${lines}
-        </svg>
-        <div class="chart-legend">${curves.map((c) => `<span class="legend-item"><span class="legend-dot" style="background:${c.color}"></span>${c.label}</span>`).join('')}</div>`;
-    },
-
-    /* ========================================================================
        设置与备份
        ======================================================================== */
     openSettings() {
@@ -2550,15 +2760,15 @@
         wide: true,
         body: `
           <div class="field-row">
-            <div class="field"><label>每日新词</label><input type="number" class="input sm" id="st-dnew" min="1" max="200" value="${s.dailyNew}" /></div>
-            <div class="field"><label>单轮复习上限</label><input type="number" class="input sm" id="st-drev" min="10" max="1000" value="${s.dailyReview}" /></div>
+            <div class="field"><label>每日新词数（不含复习）</label><input type="number" class="input sm" id="st-dnew" min="5" max="200" value="${s.dailyNew}" /></div>
+            <div class="field"><label>单轮复习上限</label><input type="number" class="input sm" id="st-drev" min="20" max="1000" value="${s.dailyReview}" /></div>
           </div>
           <div class="field-row">
             <div class="field">
               <label>记忆保持率（<span id="st-ret-val">${Math.round(s.retention * 100)}%</span>）</label>
               <input type="range" id="st-ret" min="80" max="95" step="1" value="${Math.round(s.retention * 100)}" style="width:100%" />
             </div>
-            <div class="field"><label>并发组块（3~10）</label><input type="number" class="input sm" id="st-batch" min="3" max="10" value="${s.batchSize}" /></div>
+            <div class="field"><label>并发学习词数（6~25）</label><input type="number" class="input sm" id="st-batch" min="6" max="25" value="${s.batchSize}" /><div class="field-hint">越大则同一词再现距离越远</div></div>
           </div>
           <div class="field-row">
             <div class="field"><label>发音口音</label><select class="select sm" id="st-accent"><option value="us" ${s.accent === 'us' ? 'selected' : ''}>美式真人音 (US)</option><option value="uk" ${s.accent === 'uk' ? 'selected' : ''}>英式真人音 (UK)</option></select></div>
@@ -2569,13 +2779,12 @@
               <label class="check-row" style="margin:0"><input type="checkbox" id="st-autospeak" ${s.autoSpeak ? 'checked' : ''} /> 自动播放真人读音</label>
               <button type="button" class="btn soft sm" id="st-test-tts">试听</button>
             </div>
-            <label class="check-row"><input type="checkbox" id="st-autoadv" ${s.autoAdvance ? 'checked' : ''} /> 选择 / 拼写答对后自动连跳</label>
             <label class="check-row"><input type="checkbox" id="st-sfx" ${s.soundEffects ? 'checked' : ''} /> 柔和答题反馈音效</label>
           </div>
           <div class="field">
             <label>题型</label>
             <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px">
-              <label class="check-row"><input type="checkbox" data-t="flip" ${t.flip !== false ? 'checked' : ''} /> 翻卡回忆</label>
+              <label class="check-row"><input type="checkbox" data-t="flip" ${t.flip !== false ? 'checked' : ''} /> 主动回忆</label>
               <label class="check-row"><input type="checkbox" data-t="ec" ${t.ec !== false ? 'checked' : ''} /> 英 → 中</label>
               <label class="check-row"><input type="checkbox" data-t="ce" ${t.ce !== false ? 'checked' : ''} /> 中 → 英</label>
               <label class="check-row"><input type="checkbox" data-t="listen" ${t.listen !== false ? 'checked' : ''} /> 听音辨义</label>
@@ -2600,9 +2809,8 @@
           const rng = U.$('#st-ret', m);
           const lbl = U.$('#st-ret-val', m);
           rng.addEventListener('input', () => { lbl.textContent = rng.value + '%'; });
-          U.$('#st-test-tts', m).addEventListener('click', (e) => {
+          U.$('#st-test-tts', m).addEventListener('click', () => {
             VT.tts.speak('enlightened', U.$('#st-accent', m).value, parseFloat(U.$('#st-rate', m).value) || 0.95);
-            void e;
           });
           U.$('#st-export-json', m).addEventListener('click', () => this.exportBackupJSON());
           const jf = U.$('#st-json-file', m);
@@ -2635,14 +2843,13 @@
             label: '保存',
             cls: 'primary',
             onClick: (m) => {
-              s.dailyNew = U.clamp(parseInt(U.$('#st-dnew', m).value, 10) || 20, 1, 200);
-              s.dailyReview = U.clamp(parseInt(U.$('#st-drev', m).value, 10) || 200, 10, 1000);
+              s.dailyNew = U.clamp(parseInt(U.$('#st-dnew', m).value, 10) || 40, 5, 200);
+              s.dailyReview = U.clamp(parseInt(U.$('#st-drev', m).value, 10) || 300, 20, 1000);
               s.retention = U.clamp((parseInt(U.$('#st-ret', m).value, 10) || 90) / 100, 0.75, 0.96);
-              s.batchSize = U.clamp(parseInt(U.$('#st-batch', m).value, 10) || 5, 3, 10);
+              s.batchSize = U.clamp(parseInt(U.$('#st-batch', m).value, 10) || 14, 6, 25);
               s.accent = U.$('#st-accent', m).value;
               s.speechRate = parseFloat(U.$('#st-rate', m).value) || 0.95;
               s.autoSpeak = U.$('#st-autospeak', m).checked;
-              s.autoAdvance = U.$('#st-autoadv', m).checked;
               s.soundEffects = U.$('#st-sfx', m).checked;
               const types = {};
               let anyOn = false;
@@ -2658,7 +2865,7 @@
     },
 
     exportBackupJSON() {
-      const payload = { app: 'vocab-trainer-leximem', version: 2, exportedAt: new Date().toISOString(), decks: Array.from(this.decks.values()), cards: Array.from(this.cards.values()), daylog: this.daylog, settings: this.settings };
+      const payload = { app: 'vocab-trainer-leximem', version: 3, exportedAt: new Date().toISOString(), decks: Array.from(this.decks.values()), cards: Array.from(this.cards.values()), daylog: this.daylog, settings: this.settings };
       U.download(`词忆备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(payload), 'application/json;charset=utf-8');
       U.toast('已导出备份', 'ok');
     },

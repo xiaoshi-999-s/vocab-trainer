@@ -16,13 +16,13 @@
   const VT = (window.VT = window.VT || {});
   const U = VT.util;
 
-  const GAPS = [3, 6, 10, 16];
-  const FAIL_GAP = 2;
+  const GAPS = [8, 16, 28, 42];
+  const FAIL_GAP = 6;
   const LEARN_STEPS = { 1: ['ec', 'ce', 'spell'], 2: ['ce', 'spell'], 3: ['spell'], 4: [] };
   const RELEARN_STEPS = ['ce', 'spell'];
 
   const TYPE_LABEL = {
-    intro: '新词 · 预测试', flip: '回忆释义', ec: '英 → 中', ce: '中 → 英', listen: '听音辨义',
+    intro: '新词', flip: '回忆', ec: '英 → 中', ce: '中 → 英', listen: '听音辨义',
     spell: '拼写', dictation: '听写', cloze: '例句填空',
   };
 
@@ -146,6 +146,7 @@
     this.counter = 0;
     this.active = opts.active || [];
     this.reviewQ = opts.reviewIds || [];
+    this.secondaryQ = opts.secondaryIds || [];
     this.newQ = opts.newIds || [];
     this.cramQ = opts.cramIds || [];
     this.sinceNew = 0;
@@ -157,7 +158,7 @@
   }
 
   Session.prototype.remainingCards = function () {
-    return this.newQ.length + this.reviewQ.length + this.cramQ.length + this.active.length;
+    return this.newQ.length + this.reviewQ.length + this.secondaryQ.length + this.cramQ.length + this.active.length;
   };
   Session.prototype.progress = function () {
     const r = this.remainingCards();
@@ -167,7 +168,7 @@
     return {
       new: this.newQ.length,
       learn: this.active.length,
-      review: this.reviewQ.length + this.cramQ.length,
+      review: this.reviewQ.length + this.secondaryQ.length + this.cramQ.length,
     };
   };
 
@@ -205,6 +206,14 @@
       }[step] || ['flip'];
       return chain.find(ok) || 'flip';
     }
+    if (kind === 'secondary') {
+      // 科学二次学习：采用更高提取难度的主动回忆题型（先回忆 / 中→英形近辨析 / 听音 / 拼写）
+      const S = card.S || 0;
+      let pool = S < 3 ? ['flip', 'ce', 'ec', 'listen'] : S < 15 ? ['flip', 'ce', 'spell', 'listen'] : ['flip', 'spell', 'dictation', 'ce'];
+      pool = pool.filter(ok);
+      if (pool.length) return U.pick(pool);
+      return ['flip', 'ce', 'spell', 'ec'].find(ok) || 'flip';
+    }
     // 复习：依据记忆稳定性逐级提高提取难度（期望难度）
     const S = card.S || 0;
     let pool = S < 4 ? ['flip', 'flip', 'ec', 'listen'] : S < 21 ? ['flip', 'ce', 'listen', 'cloze', 'spell'] : ['flip', 'spell', 'cloze', 'dictation'];
@@ -224,6 +233,7 @@
   Session.prototype._drop = function (cardId) {
     this.active = this.active.filter((a) => a.cardId !== cardId);
     this.reviewQ = this.reviewQ.filter((x) => x !== cardId);
+    this.secondaryQ = this.secondaryQ.filter((x) => x !== cardId);
     this.newQ = this.newQ.filter((x) => x !== cardId);
     this.cramQ = this.cramQ.filter((x) => x !== cardId);
   };
@@ -242,9 +252,16 @@
         if (id === this.lastId && this.cramQ.length > 1) { this.cramQ.push(this.cramQ.shift()); id = this.cramQ[0]; }
         return this._make('cram', id, null);
       }
+    } else if (this.mode === 'secondary') {
+      if (this.reviewQ.length) return this._make('review', this.reviewQ[0], null);
+      if (this.secondaryQ.length) {
+        let id = this.secondaryQ[0];
+        if (id === this.lastId && this.secondaryQ.length > 1) { this.secondaryQ.push(this.secondaryQ.shift()); id = this.secondaryQ[0]; }
+        return this._make('secondary', id, null);
+      }
     } else {
       const learningNew = this.active.filter((a) => a.kind === 'learn').length;
-      const batch = Math.max(1, this.app.settings.batchSize || 5);
+      const batch = Math.max(4, this.app.settings.batchSize || 14);
       const canNew = this.newQ.length > 0 && learningNew < batch;
       const ratio = this.newQ.length ? Math.max(1, Math.floor(this.reviewQ.length / this.newQ.length)) : 1;
       if (canNew && (!this.reviewQ.length || this.sinceNew >= ratio)) return this._make('intro', this.newQ[0], null);
@@ -288,7 +305,7 @@
     return {
       card: JSON.parse(JSON.stringify(card)),
       state: JSON.stringify({
-        counter: this.counter, active: this.active, reviewQ: this.reviewQ, newQ: this.newQ, cramQ: this.cramQ,
+        counter: this.counter, active: this.active, reviewQ: this.reviewQ, secondaryQ: this.secondaryQ, newQ: this.newQ, cramQ: this.cramQ,
         sinceNew: this.sinceNew, lastId: this.lastId, completed: this.completed, stats: this.stats, current: this.current,
       }),
       day: today,
@@ -359,13 +376,42 @@
       this.cramQ = this.cramQ.filter((x) => x !== card.id);
       const a = this.active.find((x) => x.cardId === card.id);
       if (G === 1) {
-        if (a) a.dueAt = this.counter + 3;
-        else this.active.push({ cardId: card.id, kind: 'cram', steps: [it.qtype], dueAt: this.counter + 3, done: 0, fails: 1, extra: 0 });
+        if (a) a.dueAt = this.counter + FAIL_GAP;
+        else this.active.push({ cardId: card.id, kind: 'cram', steps: [it.qtype], dueAt: this.counter + FAIL_GAP, done: 0, fails: 1, extra: 0 });
       } else {
         if (a) this.active = this.active.filter((x) => x !== a);
         this.completed++;
       }
       card.cramCount = (card.cramCount || 0) + 1;
+    } else if (it.kind === 'secondary') {
+      // 科学二次学习（对已学词主动二次强化：通过 FSRS 短期/长期稳定性平滑更新，答错立即进入间隔重学）
+      this.secondaryQ = this.secondaryQ.filter((x) => x !== card.id);
+      elapsed = Math.max(0, today - U.dayIndex(card.last || now, this.app.settings.dayStart));
+      const m = fs.next(card, G, elapsed);
+      card.S = m.S; card.D = m.D; card.last = now; card.reps = (card.reps || 0) + 1;
+      st.reviewCount++;
+      this.app.bumpDay({ reviews: 1, ok: G > 1 ? 1 : 0 });
+      if (G === 1) {
+        card.lapses = (card.lapses || 0) + 1;
+        st.lapses++;
+        card.state = 'relearning';
+        const steps = RELEARN_STEPS.slice();
+        card.pendingSteps = steps.slice();
+        card.dueDay = today;
+        this.active.push({ cardId: card.id, kind: 'relearn', steps, dueAt: this.counter + FAIL_GAP, done: 0, fails: 0, extra: 0 });
+        const th = this.app.settings.leechThreshold || 5;
+        if (card.lapses >= th && !card.leech) { card.leech = true; out.leech = true; st.leeches.push(card.id); }
+      } else {
+        // 已毕业复习词保留不早于明天的合理复习排期；学习中词保持原状态并标记完成本轮二次强化
+        if (card.state === 'review') {
+          const ivl = fs.interval(card.S);
+          card.ivl = ivl;
+          card.dueDay = Math.max(card.dueDay || today + 1, today + Math.min(ivl, elapsed === 0 ? Math.max(1, card.ivl || 1) : ivl));
+          out.interval = card.dueDay - today;
+        }
+        this.completed++;
+        out.graduated = true;
+      }
     } else if (it.kind === 'intro') {
       this.newQ = this.newQ.filter((x) => x !== card.id);
       this.sinceNew = 0;
