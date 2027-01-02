@@ -179,8 +179,15 @@
         this.syncFSRS();
         this.bindGlobalEvents();
         this.updateBadges();
+        if (VT.sync) await VT.sync.init(this);
         this.render();
         this.registerSW();
+        if (VT.sync) {
+          await VT.sync.checkIncomingHash();
+          if (VT.sync.isConnected() && VT.sync.cfg.auto) {
+            VT.sync.syncNow({ silent: true });
+          }
+        }
       } catch (err) {
         console.error(err);
         U.toast('初始化失败：' + (err && err.message ? err.message : err), 'err', 5000);
@@ -235,8 +242,18 @@
 
     syncFSRS() { this.fsrs.setOptions({ retention: this.settings.retention, maxInterval: this.settings.maxInterval }); },
     today() { return U.dayIndex(Date.now(), this.settings.dayStart); },
-    saveSettings() { this.syncFSRS(); return VT.db.setKV('settings', this.settings); },
-    saveCard(card) { return VT.db.put('cards', card); },
+    saveSettings(skipTouch) {
+      this.syncFSRS();
+      if (!skipTouch) this.settings.updatedAt = Date.now();
+      const p = VT.db.setKV('settings', this.settings);
+      if (!skipTouch && VT.sync) VT.sync.scheduleAutoPush();
+      return p;
+    },
+    saveCard(card) {
+      const p = VT.db.put('cards', card);
+      if (VT.sync) VT.sync.scheduleAutoPush();
+      return p;
+    },
     saveDaylog() { return VT.db.setKV('daylog', this.daylog); },
 
     bumpDay(delta) {
@@ -313,6 +330,8 @@
 
     bindGlobalEvents() {
       U.$('#brand-home').addEventListener('click', () => this.setTab('today'));
+      const syncBtn = U.$('#btn-sync');
+      if (syncBtn) syncBtn.addEventListener('click', () => this.openSyncModal());
       U.$('#btn-theme').addEventListener('click', () => this.toggleTheme());
       U.$('#btn-settings').addEventListener('click', () => this.openSettings());
       U.$$('.nav-pill, .tab-item').forEach((b) => b.addEventListener('click', () => this.setTab(b.dataset.tab)));
@@ -1018,6 +1037,7 @@
     },
 
     exitStudy() {
+      const hadWork = !!(this.session && this.session.stats && this.session.stats.answers > 0);
       this._transitioning = false;
       VT.tts.stop();
       this.session = null;
@@ -1025,6 +1045,7 @@
       document.body.classList.remove('in-study');
       U.$$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + this.tab));
       this.render();
+      if (hadWork && VT.sync) VT.sync.scheduleAutoPush(1200);
     },
 
     prefetchUpcomingAudio() {
@@ -1131,6 +1152,7 @@
       if (!this.session || !this.studyUI || !this.studyUI.card) return;
       const card = this.studyUI.card;
       card.suspended = true;
+      card.updatedAt = Date.now();
       this.saveCard(card);
       this.session._drop(card.id);
       this.session.current = null;
@@ -2368,7 +2390,10 @@
               const v = U.$('#rn-name', m).value.trim();
               if (!v) return false;
               deck.name = v;
-              VT.db.put('decks', deck).then(() => this.render());
+              VT.db.put('decks', deck).then(() => {
+                if (VT.sync) VT.sync.scheduleAutoPush(1500);
+                this.render();
+              });
               return true;
             },
           },
@@ -2390,6 +2415,7 @@
       if (this.settings.activeDeckId === id) { this.settings.activeDeckId = 'all'; this.settings.activeUnit = ''; }
       if (this.browse.deckId === id) this.browse.deckId = 'all';
       await Promise.all([VT.db.del('decks', id), VT.db.delMany('cards', ids), VT.db.delLogsForCards(idSet), this.saveSettings()]);
+      if (VT.sync) VT.sync.scheduleAutoPush(1500);
       this.render();
     },
 
@@ -2495,10 +2521,11 @@
           U.$('#ec-speak', m).addEventListener('click', (e) => this.speak(card.word, false, e.currentTarget));
           U.$('#ec-toggle-sus', m).addEventListener('click', () => {
             card.suspended = !card.suspended;
+            card.updatedAt = Date.now();
             this.saveCard(card).then(() => { close(); this.render(); });
           });
           U.$('#ec-reset-mem', m).addEventListener('click', () => {
-            Object.assign(card, { state: 'new', S: 0, D: 0, ivl: 0, dueDay: null, last: null, reps: 0, lapses: 0, leech: false, pendingSteps: null });
+            Object.assign(card, { state: 'new', S: 0, D: 0, ivl: 0, dueDay: null, last: null, reps: 0, lapses: 0, leech: false, pendingSteps: null, updatedAt: Date.now() });
             this.saveCard(card).then(() => { close(); this.render(); });
           });
           const delBtn = U.$('#ec-del', m);
@@ -2529,6 +2556,7 @@
               card.enDef = U.$('#ec-endef', m).value.trim();
               card.example = U.$('#ec-ex', m).value.trim();
               card.note = U.$('#ec-note', m).value.trim();
+              card.updatedAt = Date.now();
               this.saveCard(card).then(() => this.render());
               return true;
             },
@@ -2812,6 +2840,7 @@
       this.settings.activeUnit = '';
       this.browse.deckId = deck.id;
       await this.saveSettings();
+      if (VT.sync) VT.sync.scheduleAutoPush(1500);
       imp.entries = []; imp.skipped = []; imp.pasteText = ''; imp.dup = 0; imp.autofilled = 0; imp.filter = 'all';
       U.toast(`已导入 ${toAdd.length} 词`, 'ok');
       this.setTab('today');
@@ -2864,8 +2893,9 @@
           </div>
           <div class="divider"></div>
           <div class="field">
-            <label>数据与备份</label>
+            <label>跨设备同步与数据备份</label>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn primary sm" id="st-open-sync">跨设备云同步 / 扫码同步</button>
               <button type="button" class="btn sm" id="st-export-json">导出备份</button>
               <button type="button" class="btn sm" id="st-import-json">恢复备份</button>
               <input type="file" id="st-json-file" accept=".json,application/json" hidden />
@@ -2881,6 +2911,8 @@
           U.$('#st-test-tts', m).addEventListener('click', () => {
             VT.tts.speak('enlightened', U.$('#st-accent', m).value, parseFloat(U.$('#st-rate', m).value) || 0.95);
           });
+          const openSyncBtn = U.$('#st-open-sync', m);
+          if (openSyncBtn) openSyncBtn.addEventListener('click', () => { close(); setTimeout(() => this.openSyncModal(), 180); });
           U.$('#st-export-json', m).addEventListener('click', () => this.exportBackupJSON());
           const jf = U.$('#st-json-file', m);
           U.$('#st-import-json', m).addEventListener('click', () => jf.click());
@@ -2931,6 +2963,260 @@
             },
           },
         ],
+      });
+    },
+
+    /* ========================================================================
+       跨设备同步中心（GitHub 私有云同步 + 面对面扫码一键同步）
+       ======================================================================== */
+    openSyncModal(initialTab) {
+      if (!VT.sync) return U.toast('同步模块未加载', 'err');
+      let tab = initialTab || (VT.sync.isConnected() ? 'gh' : 'gh');
+      let showPairQR = true;
+      let busyConnect = false;
+      let errMsg = '';
+      let snapCache = null;
+
+      U.modal({
+        title: '跨设备同步',
+        wide: true,
+        body: `<div id="sync-modal-inner"></div>`,
+        onOpen: (m, close) => {
+          const inner = U.$('#sync-modal-inner', m);
+
+          const renderInner = async () => {
+            const S = VT.sync;
+            const connected = S.isConnected();
+
+            let contentHtml = '';
+            if (tab === 'gh') {
+              if (!connected) {
+                const tokenUrl = 'https://github.com/settings/tokens/new?scopes=gist&description=LexiMem-Vocab-Sync';
+                contentHtml = `
+                  <div class="sync-steps">
+                    <div><b>第 1 步</b>：点击下方按钮打开 GitHub，页面已自动勾选最小权限 <b>gist</b>，拉到底部点绿色 <b>Generate token</b> 并复制生成的密钥。</div>
+                    <div><b>第 2 步</b>：将密钥粘贴到下方，本机自动创建/发现同一账号下的私有云存档（Secret Gist），以后多设备自动合并词书与背词进度。</div>
+                  </div>
+                  <a class="btn block" href="${tokenUrl}" target="_blank" rel="noopener noreferrer" style="margin-bottom:12px;text-decoration:none">
+                    前往 GitHub 一键生成同步密钥 (gist) ↗
+                  </a>
+                  <div class="field">
+                    <label for="gh-token-input">GitHub 同步密钥（Token）</label>
+                    <div class="sync-paste-row">
+                      <input type="password" class="input sm" id="gh-token-input" placeholder="粘贴 ghp_... 或 github_pat_..." autocomplete="off" spellcheck="false" />
+                      <button type="button" class="btn soft sm" id="gh-toggle-vis" style="flex-shrink:0">显示</button>
+                    </div>
+                    <div class="field-hint">仅存在你本机浏览器中，直连 api.github.com，不经任何第三方服务器。</div>
+                  </div>
+                  <button type="button" class="btn primary lg block" id="gh-connect-btn" ${busyConnect ? 'disabled' : ''}>
+                    ${busyConnect ? '正在连接并同步…' : '连接 GitHub 并立即同步'}
+                  </button>
+                  ${errMsg ? `<div class="sync-error-box" id="gh-err-box">${U.esc(errMsg)}</div>` : ''}
+                `;
+              } else {
+                const pairUrl = S.buildGitHubPairUrl();
+                const pairSvg = pairUrl && VT.qr ? VT.qr.toSVG(pairUrl, 200) : '';
+                const avatarHtml = S.cfg.avatar
+                  ? `<img src="${U.esc(S.cfg.avatar)}" alt="" />`
+                  : U.esc((S.cfg.username || 'G').slice(0, 1).toUpperCase());
+                contentHtml = `
+                  <div class="sync-card">
+                    <div class="sync-user-row">
+                      <div class="sync-user-left">
+                        <span class="sync-avatar-mono">${avatarHtml}</span>
+                        <div style="min-width:0">
+                          <div class="sync-user-name">@${U.esc(S.cfg.username || 'GitHub')}</div>
+                          <div class="sync-user-meta">私有 Gist · 上次同步：${U.esc(S.formatSyncTime(S.cfg.lastSyncAt))}</div>
+                        </div>
+                      </div>
+                      <span class="pill ${S.state === 'err' ? 'outline' : 'solid'}">${S.state === 'syncing' ? '同步中' : S.state === 'err' ? '异常' : '已连接'}</span>
+                    </div>
+                    ${S.lastError && S.state === 'err' ? `<div class="sync-error-box">${U.esc(S.lastError)}</div>` : ''}
+                    <div class="dock-row" style="margin-top:12px">
+                      <button type="button" class="btn primary sm" id="gh-sync-now" ${S._busy ? 'disabled' : ''}>${S._busy ? '同步中…' : '立即双向同步'}</button>
+                      <button type="button" class="btn sm" id="gh-disconnect" style="flex:0 0 auto">退出绑定</button>
+                    </div>
+                  </div>
+
+                  <div class="field" style="margin-bottom:12px">
+                    <label class="check-row"><input type="checkbox" id="gh-auto-toggle" ${S.cfg.auto ? 'checked' : ''} /> 背完单词及切回页面时自动云同步</label>
+                  </div>
+
+                  <div class="qr-stage">
+                    <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px">
+                      <strong style="font-size:13.5px">手机扫码一键登录同账号</strong>
+                      <button type="button" class="btn ghost sm" id="gh-toggle-qr" style="min-height:26px;padding:0 8px">${showPairQR ? '隐藏二维码' : '显示二维码'}</button>
+                    </div>
+                    ${
+                      showPairQR && pairSvg
+                        ? `<div class="qr-frame" id="gh-pair-qr">${pairSvg}</div>
+                           <div class="card-sub">用手机相机 / 微信扫一扫，打开页面确认即可绑定同一云账号，无需手输密钥</div>`
+                        : `<div class="card-sub" style="padding:8px 0">已隐藏配对二维码，点击右上角可随时展开给另一台设备扫码</div>`
+                    }
+                    <div class="sync-warn-note">隐私提示：此配对码包含你的 GitHub 同步密钥，仅限本人设备扫码，请勿截图分享给他人。</div>
+                    <button type="button" class="btn soft sm block" id="gh-copy-pair">复制一键配对链接（发给自己打开）</button>
+                  </div>
+                `;
+              }
+            } else {
+              // Tab 2: 扫码同步进度（免登录 · 离线直传）
+              if (!snapCache) snapCache = await S.buildSnapshotUrl();
+              const snap = snapCache;
+              const qrSvg = snap.fitsQR && VT.qr ? VT.qr.toSVG(snap.url, 210) : '';
+              const customDeckCount = Array.from(this.decks.values()).filter((d) => d.id !== 'deck-textbook-u1-u7').length;
+
+              contentHtml = `
+                <div class="qr-stage">
+                  <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px;flex-wrap:wrap">
+                    <strong style="font-size:13.5px">本机进度二维码（免登录）</strong>
+                    <span class="pill">已打包 ${snap.count} 词进度</span>
+                  </div>
+                  ${
+                    snap.fitsQR && qrSvg
+                      ? `<div class="qr-frame" id="snap-qr">${qrSvg}</div>
+                         <div class="card-sub">${
+                           snap.count > 0
+                             ? '用另一台设备扫一扫直接打开链接，自动智能合并教材进度与近 14 天打卡（不覆盖、不重复）'
+                             : '当前尚无已学教材词进度，背完几个词后即可扫码同步给手机'
+                         }</div>`
+                      : `<div class="sync-warn-note">当前已学词条与笔记较多，已超出单张二维码最佳容量。请直接点击下方「复制同步码」发给另一台设备粘贴，或使用左侧「GitHub 云同步」无限容量自动同步。</div>`
+                  }
+                  <div class="dock-row" style="width:100%">
+                    <button type="button" class="btn primary sm" id="snap-copy-code">复制同步码</button>
+                    <button type="button" class="btn sm" id="snap-copy-url">复制同步链接</button>
+                  </div>
+                  <input type="text" class="input sm" id="snap-code-preview" readonly value="${U.esc(snap.code)}" aria-label="本机同步码" style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-2)" />
+                  ${
+                    customDeckCount > 0
+                      ? `<div class="card-sub" style="width:100%;text-align:left">提示：你还有 ${customDeckCount} 本自定义上传词书，完整跨设备同步请切换到左侧「GitHub 云同步」。</div>`
+                      : ''
+                  }
+                </div>
+
+                <div class="field" style="margin-bottom:4px">
+                  <label for="snap-paste-input">接收进度：粘贴同步码或同步链接</label>
+                  <div class="sync-paste-row">
+                    <input type="text" class="input sm" id="snap-paste-input" placeholder="粘贴 LM:... 或 #sync_snap=... / #sync_gh=..." autocomplete="off" spellcheck="false" />
+                    <button type="button" class="btn primary sm" id="snap-apply-btn" style="flex-shrink:0">合并</button>
+                  </div>
+                  <div class="field-hint">支持智能双向去重合并，保留两台设备中更高的复习次数与最新笔记。</div>
+                </div>
+                ${errMsg ? `<div class="sync-error-box" id="snap-err-box">${U.esc(errMsg)}</div>` : ''}
+              `;
+            }
+
+            inner.innerHTML = `
+              <div class="seg-tabs" id="sync-tabs">
+                <button type="button" class="seg-btn ${tab === 'gh' ? 'active' : ''}" data-stab="gh">GitHub 云同步${connected ? ' · 已连' : ''}</button>
+                <button type="button" class="seg-btn ${tab === 'qr' ? 'active' : ''}" data-stab="qr">扫码同步进度</button>
+              </div>
+              ${contentHtml}
+            `;
+
+            U.$$('#sync-tabs .seg-btn', inner).forEach((btn) => {
+              btn.addEventListener('click', () => {
+                tab = btn.dataset.stab;
+                errMsg = '';
+                snapCache = null;
+                renderInner();
+              });
+            });
+
+            if (tab === 'gh' && !connected) {
+              const inp = U.$('#gh-token-input', inner);
+              const vis = U.$('#gh-toggle-vis', inner);
+              const connBtn = U.$('#gh-connect-btn', inner);
+              vis.addEventListener('click', () => {
+                const isPwd = inp.type === 'password';
+                inp.type = isPwd ? 'text' : 'password';
+                vis.textContent = isPwd ? '隐藏' : '显示';
+              });
+              const doConnect = async () => {
+                const tok = inp.value.trim();
+                if (!tok) {
+                  errMsg = '请先粘贴 GitHub Token（勾选 gist 权限生成）';
+                  renderInner();
+                  return;
+                }
+                busyConnect = true;
+                errMsg = '';
+                renderInner();
+                try {
+                  await S.connectGitHub(tok);
+                  busyConnect = false;
+                  renderInner();
+                } catch (e) {
+                  busyConnect = false;
+                  errMsg = e && e.message ? e.message : '连接失败，请检查 Token 与网络';
+                  renderInner();
+                }
+              };
+              connBtn.addEventListener('click', doConnect);
+              inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doConnect(); } });
+            } else if (tab === 'gh' && connected) {
+              U.$('#gh-sync-now', inner).addEventListener('click', async () => {
+                await S.syncNow({ silent: false });
+                renderInner();
+              });
+              U.$('#gh-disconnect', inner).addEventListener('click', async () => {
+                if (!(await U.confirm('退出 GitHub 云同步绑定？（本机已背数据会完整保留，不会删除）', { okText: '退出绑定' }))) return;
+                await S.disconnect();
+                U.toast('已退出云同步', 'info');
+                renderInner();
+              });
+              U.$('#gh-auto-toggle', inner).addEventListener('change', async (e) => {
+                S.cfg.auto = e.target.checked;
+                await S.saveCfg();
+              });
+              U.$('#gh-toggle-qr', inner).addEventListener('click', () => {
+                showPairQR = !showPairQR;
+                renderInner();
+              });
+              U.$('#gh-copy-pair', inner).addEventListener('click', async () => {
+                const url = S.buildGitHubPairUrl();
+                if (url && (await S.copyText(url))) U.toast('已复制一键配对链接（含密钥，请仅发给自己）', 'ok', 2800);
+                else U.toast('复制失败，请直接扫码', 'warn');
+              });
+            } else {
+              const prevInp = U.$('#snap-code-preview', inner);
+              if (prevInp) prevInp.addEventListener('click', () => prevInp.select());
+              U.$('#snap-copy-code', inner).addEventListener('click', async () => {
+                if (snapCache && (await S.copyText(snapCache.code))) U.toast('已复制同步码', 'ok');
+                else U.toast('复制失败', 'warn');
+              });
+              U.$('#snap-copy-url', inner).addEventListener('click', async () => {
+                if (snapCache && (await S.copyText(snapCache.url))) U.toast('已复制同步链接', 'ok');
+                else U.toast('复制失败', 'warn');
+              });
+              const pInp = U.$('#snap-paste-input', inner);
+              const applyBtn = U.$('#snap-apply-btn', inner);
+              const doApply = async () => {
+                errMsg = '';
+                try {
+                  const res = await S.applyPastedInput(pInp.value);
+                  if (res.kind === 'gh') {
+                    U.toast(`已绑定 GitHub 账号 @${res.username}`, 'ok', 2600);
+                    tab = 'gh';
+                    renderInner();
+                  } else {
+                    U.toast(`合并成功！共同步 ${res.total} 词进度（更新 ${res.updated} 词）`, 'ok', 2800);
+                    snapCache = null;
+                    pInp.value = '';
+                    renderInner();
+                  }
+                } catch (e) {
+                  errMsg = e && e.message ? e.message : '解析失败，请确认粘贴内容完整';
+                  renderInner();
+                }
+              };
+              applyBtn.addEventListener('click', doApply);
+              pInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doApply(); } });
+            }
+          };
+
+          renderInner();
+        },
+        actions: [{ label: '完成', cls: 'ghost' }],
       });
     },
 

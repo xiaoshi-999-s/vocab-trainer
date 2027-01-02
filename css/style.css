@@ -196,6 +196,162 @@ body.in-study .app-main { padding: 0; max-width: 680px; }
 .icon-btn:active { transform: scale(0.95); }
 .icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
+/* 跨设备同步按钮与状态点（纯黑白极简） */
+.sync-pill-btn {
+  gap: 5px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--ink-3);
+  background: transparent;
+  flex-shrink: 0;
+  transition: all 0.2s;
+}
+.sync-dot.on {
+  border-color: var(--ink-1);
+  background: var(--ink-1);
+}
+.sync-dot.syncing {
+  border-color: var(--ink-1);
+  background: var(--ink-1);
+  animation: syncPulse 0.9s ease-in-out infinite alternate;
+}
+.sync-dot.err {
+  border-color: var(--ink-1);
+  border-style: dashed;
+  background: transparent;
+}
+@keyframes syncPulse {
+  from { opacity: 0.22; transform: scale(0.8); }
+  to { opacity: 1; transform: scale(1.1); }
+}
+
+/* ==================== Sync Hub Modal ==================== */
+.sync-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  padding: 13px 14px;
+  margin-bottom: 12px;
+}
+.sync-user-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sync-user-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.sync-avatar-mono {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 14px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.sync-avatar-mono img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: grayscale(100%) contrast(1.08);
+}
+.sync-user-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sync-user-meta {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-surface);
+  margin-bottom: 12px;
+  text-align: center;
+}
+/* 重要：二维码容器在暗黑模式下必须始终保持纯白底+黑码，保证手机原生/微信 100% 可扫 */
+.qr-frame {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  border-radius: 12px;
+  background: #FFFFFF !important;
+  border: 1.5px solid #0A0A0A;
+  line-height: 0;
+}
+.qr-frame svg {
+  display: block;
+  width: min(210px, 64vw);
+  height: min(210px, 64vw);
+}
+.sync-warn-note {
+  font-size: 12px;
+  color: var(--ink-2);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-strong);
+  border-radius: 9px;
+  padding: 8px 10px;
+  line-height: 1.5;
+  text-align: left;
+  width: 100%;
+}
+.sync-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  line-height: 1.55;
+  margin-bottom: 12px;
+}
+.sync-steps b { color: var(--ink-1); }
+.sync-error-box {
+  font-size: 12.5px;
+  color: var(--ink-1);
+  border: 1px dashed var(--ink-1);
+  background: var(--bg-subtle);
+  border-radius: 9px;
+  padding: 8px 11px;
+  margin-top: 8px;
+}
+.sync-paste-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.sync-paste-row .input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
 /* ==================== Mobile Bottom Tab Bar ==================== */
 .mobile-tabbar {
   position: fixed;
@@ -1152,6 +1308,7 @@ body.in-study .app-main { padding: 0; max-width: 680px; }
 .import-opts-grid { display: grid; grid-template-columns: 1fr; gap: 10px; margin: 14px 0; }
 .check-row { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--ink-2); cursor: pointer; }
 .check-row input { width: 16px; height: 16px; accent-color: var(--ink-1); }
+input[type="range"] { accent-color: var(--ink-1); }
 
 .preview-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; max-height: 360px; overflow-y: auto; }
 .preview-table { width: 100%; border-collapse: collapse; font-size: 13px; }
