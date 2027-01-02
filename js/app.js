@@ -11,13 +11,15 @@
 
   const TEXTBOOK_SEED_KEY = 'textbook_seeded_2026_12_31';
   const V3_PREFS_KEY = 'v3_prefs_migrated';
+  const V35_PREFS_KEY = 'v35_prefs_migrated';
 
   const DEFAULT_SETTINGS = {
     dailyNew: 40,       // 每日新词目标 40 个（不含复习）
     dailyReview: 300,   // 二次复习独立配额
     retention: 0.9,
     maxInterval: 365,
-    batchSize: 14,      // 并发词数拉大至 14，配合 8/16/28 间隔拉远再现距离
+    batchSize: 16,      // 并发词数 16，配合 8/14/22/32 五维拉远再现距离
+    mixWeakReviews: true, // 新词学习时自动混入薄弱已学词一起复习
     dayStart: 4,
     leechThreshold: 5,
     accent: 'us',
@@ -133,7 +135,7 @@
     /* ---------------- 初始化 ---------------- */
     async init() {
       try {
-        const [decks, cards, logs, savedSettings, savedDaylog, seeded, v3Migrated] = await Promise.all([
+        const [decks, cards, logs, savedSettings, savedDaylog, seeded, v3Migrated, v35Migrated] = await Promise.all([
           VT.db.getAll('decks'),
           VT.db.getAll('cards'),
           VT.db.getAll('logs'),
@@ -141,6 +143,7 @@
           VT.db.getKV('daylog'),
           VT.db.getKV(TEXTBOOK_SEED_KEY),
           VT.db.getKV(V3_PREFS_KEY),
+          VT.db.getKV(V35_PREFS_KEY),
         ]);
         decks.forEach((d) => this.decks.set(d.id, d));
         cards.forEach((c) => this.cards.set(c.id, c));
@@ -154,12 +157,13 @@
         const t = this.settings.theme;
         this.settings.theme = t === 'dark' || t === 'ink' ? 'dark' : 'light';
 
-        // 一次性迁移 v3 学习参数：每日新词默认 40（不含复习）、拉大并发与再现间隔
-        if (!v3Migrated) {
+        // 一次性迁移 v3 / v3.5 学习参数：每日新词 40（不含复习）、并发 16、复习词自动混入
+        if (!v3Migrated || !v35Migrated) {
           if (!savedSettings || (savedSettings.dailyNew || 20) <= 20) this.settings.dailyNew = 40;
-          if (!savedSettings || (savedSettings.batchSize || 5) < 12) this.settings.batchSize = 14;
+          if (!savedSettings || (savedSettings.batchSize || 5) < 16) this.settings.batchSize = 16;
+          if (this.settings.mixWeakReviews === undefined) this.settings.mixWeakReviews = true;
           delete this.settings.autoAdvance;
-          await Promise.all([VT.db.setKV(V3_PREFS_KEY, true), this.saveSettings()]);
+          await Promise.all([VT.db.setKV(V3_PREFS_KEY, true), VT.db.setKV(V35_PREFS_KEY, true), this.saveSettings()]);
         }
 
         if (!seeded && Array.isArray(window.VT_TEXTBOOK) && window.VT_TEXTBOOK.length) {
@@ -492,7 +496,27 @@
       const plannedNew = news.slice(0, remNewQuota);
       const plannedReviews = reviews.slice(0, Math.max(20, this.settings.dailyReview || 300));
 
-      const estSec = plannedReviews.length * 10 + learning.length * 16 + plannedNew.length * 26;
+      // 若开启「复习与新词混合」且今日正式到期复习不足 12 词，自动补充前日薄弱已学词一起复习
+      let autoSecondary = [];
+      if (this.settings.mixWeakReviews !== false && plannedReviews.length < 12) {
+        const need = 12 - plannedReviews.length;
+        const dueIdSet = new Set(plannedReviews.map((c) => c.id));
+        const earlierWeak = scope
+          .filter(
+            (c) =>
+              c.state === 'review' &&
+              !dueIdSet.has(c.id) &&
+              c.firstSeenDay != null &&
+              c.firstSeenDay < today &&
+              (!c.last || U.dayIndex(c.last, this.settings.dayStart) < today) &&
+              (c.S || 0) < 21
+          )
+          .sort((a, b) => (this.cardRetrievability(a, today) || 0) - (this.cardRetrievability(b, today) || 0));
+        autoSecondary = earlierWeak.slice(0, need);
+      }
+
+      const totalMixReviews = plannedReviews.length + autoSecondary.length;
+      const estSec = totalMixReviews * 12 + learning.length * 18 + plannedNew.length * 32;
       const estMin = estSec > 0 ? Math.max(1, Math.round(estSec / 60)) : 0;
 
       return {
@@ -500,6 +524,8 @@
         learnedCount,
         learning,
         reviews: plannedReviews,
+        autoSecondary,
+        totalMixReviews,
         allDueReviews: reviews.length,
         newQueue: plannedNew,
         dailyNewTarget,
@@ -586,7 +612,7 @@
       const streak = this.getStreak();
       const today = this.today();
       const todayEntries = this.getDayWordEntries('today');
-      const totalTodayTask = plan.learning.length + plan.reviews.length + plan.newQueue.length;
+      const totalTodayTask = plan.learning.length + plan.totalMixReviews + plan.newQueue.length;
       const newDone = plan.todayLog.newCount || 0;
       const revDone = plan.todayLog.reviews || 0;
       const doneTotal = newDone + revDone;
@@ -636,9 +662,11 @@
         : '';
 
       const startLabel =
-        plan.reviews.length > 0 && plan.newQueue.length > 0
-          ? `开始学习（新词 ${plan.newQueue.length} + 复习 ${plan.reviews.length}${plan.learning.length ? ' + 巩固 ' + plan.learning.length : ''}）`
-          : `开始学习（共 ${totalTodayTask} 词）`;
+        plan.totalMixReviews > 0 && plan.newQueue.length > 0
+          ? `开始混合学习（新词 ${plan.newQueue.length} + 复习 ${plan.totalMixReviews} 一起学）`
+          : plan.totalMixReviews > 0
+          ? `开始复习巩固（${totalTodayTask} 词）`
+          : `开始学习（${totalTodayTask} 词 · 五维巩固）`;
 
       root.innerHTML = `
         ${deckChipsHtml}
@@ -669,8 +697,8 @@
               <div class="today-num-lbl">待学新词 (${newDone}/${plan.dailyNewTarget})</div>
             </div>
             <div class="today-num-box">
-              <div class="today-num-val">${plan.reviews.length}</div>
-              <div class="today-num-lbl">待二次复习</div>
+              <div class="today-num-val">${plan.totalMixReviews}</div>
+              <div class="today-num-lbl">混合复习词</div>
             </div>
             <div class="today-num-box">
               <div class="today-num-val">${plan.learning.length}</div>
@@ -944,6 +972,7 @@
         extra: 0,
       }));
       const reviewIds = plan.reviews.map((c) => c.id);
+      const secondaryIds = (plan.autoSecondary || []).map((c) => c.id);
       let newIds;
       if (extraNew > 0) {
         const allNew = this.cardsInScope(this.settings.activeDeckId, this.settings.activeUnit)
@@ -953,10 +982,10 @@
       } else {
         newIds = plan.newQueue.map((c) => c.id);
       }
-      if (!active.length && !reviewIds.length && !newIds.length) {
+      if (!active.length && !reviewIds.length && !secondaryIds.length && !newIds.length) {
         return U.toast('当前范围没有待学或待复单词', 'info');
       }
-      this.session = new VT.Session(this, { mode: 'study', active, reviewIds, newIds });
+      this.session = new VT.Session(this, { mode: 'study', active, reviewIds, secondaryIds, newIds });
       this.sessionTitle = '学习';
       this.enterStudyMode();
     },
@@ -1109,6 +1138,24 @@
       this.transitionCard('next', () => this.prepareNextCard(null, 'next'));
     },
 
+    /** 自动从词库中检索最易混淆的形近词（防止串词，记得更清晰） */
+    findConfusables(card) {
+      if (!card || !card.word || card.word.length < 4 || /\s/.test(card.word)) return [];
+      const key = U.normWord(card.word);
+      const seen = new Set([key]);
+      const hits = [];
+      for (const c of this.cards.values()) {
+        if (!c.meaning || !c.word || /\s/.test(c.word)) continue;
+        const k = U.normWord(c.word);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        const s = Q.similarity(card.word, c.word);
+        if (s >= 0.64) hits.push({ c, s });
+      }
+      hits.sort((a, b) => b.s - a.s);
+      return hits.slice(0, 2).map((x) => x.c);
+    },
+
     /** 一步式科学回忆：直接先选「不认识 / 模糊 / 认识」，立即展开释义供核对，手动点「下一个」 */
     judgeRecall(rating) {
       const ui = this.studyUI;
@@ -1120,14 +1167,19 @@
 
       if (rating === 1) {
         sfx.play('wrong');
-        ui.banner = { cls: 'again', text: '不认识 · 将在 8 词之后间隔巩固' };
+        ui.banner = {
+          cls: 'again',
+          text: it.kind === 'intro' ? '不认识 · 8词后开启 4 轮跨模态巩固（英中→听音→中英→拼写）' : '不认识 · 6词后开启 3 轮间隔重学',
+        };
       } else if (rating === 2) {
         sfx.play('ok');
-        const ivl = it.kind === 'review' && prev[2] ? ` · 预计 ${prev[2]}后复习` : ' · 稍后间隔巩固';
-        ui.banner = { cls: 'good', text: '模糊' + ivl + '（核对无误点下一个）' };
+        ui.banner = {
+          cls: 'good',
+          text: it.kind === 'intro' ? '模糊 · 8词后开启 3 轮巩固（英中→中英→拼写）' : '模糊 · 8词后追加 1 轮主动提取巩固',
+        };
       } else {
         sfx.play('ok');
-        const ivl = it.kind === 'review' && prev[3] ? ` · 预计 ${prev[3]}后复习` : it.kind === 'intro' ? ' · 稍后拼写验证' : ' · 已巩固';
+        const ivl = it.kind === 'review' && prev[3] ? ` · 预计 ${prev[3]}后复习` : it.kind === 'intro' ? ' · 8词后经中英与拼写 2 轮防伪熟校验' : ' · 已巩固';
         ui.banner = { cls: 'good', text: '认识' + ivl + '（想错了可点左侧纠正）' };
       }
       this.renderStudy();
@@ -1172,7 +1224,7 @@
         for (let i = 0; i < total; i++) {
           dots.push(`<span class="step-dot ${i < activeEntry.done ? 'done' : i === activeEntry.done ? 'cur' : ''}"></span>`);
         }
-        stepHtml = `<span class="step-dots">${dots.join('')}</span>`;
+        stepHtml = `<span class="step-meta"><span>${activeEntry.done + 1}/${total}</span><span class="step-dots">${dots.join('')}</span></span>`;
       }
 
       const barsSvg = `<span class="voice-bars" aria-hidden="true"><i></i><i></i><i></i></span>`;
@@ -1235,6 +1287,19 @@
 
       let revealHtml = '';
       if (ui.revealed) {
+        const confusables = this.findConfusables(card);
+        const confuseHtml = confusables.length
+          ? `<div class="confuse-box">
+               <span class="confuse-lbl">易混辨析</span>
+               ${confusables
+                 .map(
+                   (cw) =>
+                     `<button type="button" class="confuse-chip" data-csay="${U.esc(cw.word)}" title="点击听读音"><b>${U.esc(cw.word)}</b> ${U.esc(U.shortMeaning(cw.meaning, 12))}</button>`
+                 )
+                 .join('')}
+             </div>`
+          : '';
+
         revealHtml = `
           <div class="reveal-panel">
             ${ui.banner ? `<div class="feedback-banner ${ui.banner.cls}"><span>${U.esc(ui.banner.text)}</span></div>` : ''}
@@ -1256,6 +1321,7 @@
                    </div>`
             }
             ${card.enDef ? `<div class="en-def">${U.esc(card.enDef)}</div>` : ''}
+            ${confuseHtml}
             ${
               card.example
                 ? `<div class="example-box">
@@ -1318,6 +1384,7 @@
       U.$('#study-edit', root).addEventListener('click', () => this.openCardModal(card.id, true));
 
       U.$$('[data-act="speak"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.word, false, b); }));
+      U.$$('[data-csay]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(b.dataset.csay, false, b); }));
       U.$$('[data-act="speak-slow"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.word, true, b); }));
       U.$$('[data-act="speak-ex"]', root).forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); this.speak(card.example, false, b); }));
       U.$$('[data-act="flip-accent"]', root).forEach((b) => {
@@ -1509,11 +1576,12 @@
       if (qtype === 'intro' || qtype === 'flip') {
         if (!ui.revealed) {
           const prev = it.kind === 'review' ? this.session.preview() || {} : {};
+          const isRev = it.kind === 'review' || it.kind === 'secondary';
           return `
             <div class="rate-grid-3">
-              <button type="button" class="rate-btn" data-judge="1"><strong>不认识</strong><span>${it.kind === 'review' ? '重新巩固' : '间隔强化'}</span></button>
-              <button type="button" class="rate-btn" data-judge="2"><strong>模糊</strong><span>${prev[2] || '加深记忆'}</span></button>
-              <button type="button" class="rate-btn r3" data-judge="3"><strong>认识</strong><span>${prev[3] || '检验释义'}</span></button>
+              <button type="button" class="rate-btn" data-judge="1"><strong>不认识</strong><span>${isRev ? '3轮重学' : '5轮巩固'}</span></button>
+              <button type="button" class="rate-btn" data-judge="2"><strong>模糊</strong><span>${isRev ? '追加巩固' : '4轮巩固'}</span></button>
+              <button type="button" class="rate-btn r3" data-judge="3"><strong>认识</strong><span>${prev[3] || (isRev ? '已巩固' : '3轮校验')}</span></button>
             </div>`;
         }
         if (ui.pendingRating === 1) {
@@ -2779,6 +2847,7 @@
               <label class="check-row" style="margin:0"><input type="checkbox" id="st-autospeak" ${s.autoSpeak ? 'checked' : ''} /> 自动播放真人读音</label>
               <button type="button" class="btn soft sm" id="st-test-tts">试听</button>
             </div>
+            <label class="check-row"><input type="checkbox" id="st-mixweak" ${s.mixWeakReviews !== false ? 'checked' : ''} /> 每日学习自动混入复习词与薄弱已学词（新词与复习一起学）</label>
             <label class="check-row"><input type="checkbox" id="st-sfx" ${s.soundEffects ? 'checked' : ''} /> 柔和答题反馈音效</label>
           </div>
           <div class="field">
@@ -2850,6 +2919,7 @@
               s.accent = U.$('#st-accent', m).value;
               s.speechRate = parseFloat(U.$('#st-rate', m).value) || 0.95;
               s.autoSpeak = U.$('#st-autospeak', m).checked;
+              s.mixWeakReviews = U.$('#st-mixweak', m).checked;
               s.soundEffects = U.$('#st-sfx', m).checked;
               const types = {};
               let anyOn = false;

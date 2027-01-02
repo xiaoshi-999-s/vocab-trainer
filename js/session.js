@@ -16,10 +16,16 @@
   const VT = (window.VT = window.VT || {});
   const U = VT.util;
 
-  const GAPS = [8, 16, 28, 42];
+  const GAPS = [8, 14, 22, 32];
   const FAIL_GAP = 6;
-  const LEARN_STEPS = { 1: ['ec', 'ce', 'spell'], 2: ['ce', 'spell'], 3: ['spell'], 4: [] };
-  const RELEARN_STEPS = ['ce', 'spell'];
+  // 五维梯度巩固：初认编码 → 英译中辨识 → 听音直连 → 中译英形近辨析 → 主动拼写生成
+  const LEARN_STEPS = {
+    1: ['ec', 'listen', 'ce', 'spell'], // 不认识：首次 + 4 轮跨模态间隔提取 = 共 5 轮
+    2: ['ec', 'ce', 'spell'],           // 模糊：首次 + 3 轮跨模态间隔提取 = 共 4 轮
+    3: ['ce', 'spell'],                 // 认识：首次 + 2 轮防伪熟校验 = 共 3 轮
+    4: [],                              // 太熟了：直接按长期复习排期
+  };
+  const RELEARN_STEPS = ['ec', 'ce', 'spell']; // 复习遗忘：3 步间隔重学
 
   const TYPE_LABEL = {
     intro: '新词', flip: '回忆', ec: '英 → 中', ce: '中 → 英', listen: '听音辨义',
@@ -149,6 +155,11 @@
     this.secondaryQ = opts.secondaryIds || [];
     this.newQ = opts.newIds || [];
     this.cramQ = opts.cramIds || [];
+    // 记录初始队列长度，实现全程均匀比例交错（复习词与新词从头到尾丝滑穿插）
+    this.initReviewTotal = this.reviewQ.length + this.secondaryQ.length;
+    this.initNewTotal = this.newQ.length;
+    this.poppedReviews = 0;
+    this.poppedNews = 0;
     this.sinceNew = 0;
     this.current = null;
     this.lastId = null;
@@ -200,7 +211,8 @@
     }
     if (kind === 'learn' || kind === 'relearn') {
       const chain = {
-        ec: ['ec', 'listen', 'ce', 'flip'],
+        ec: ['ec', 'ce', 'flip'],
+        listen: ['listen', 'ec', 'ce', 'flip'],
         ce: ['ce', 'ec', 'listen', 'flip'],
         spell: ['spell', 'cloze', 'dictation', 'ce', 'ec', 'flip'],
       }[step] || ['flip'];
@@ -261,11 +273,27 @@
       }
     } else {
       const learningNew = this.active.filter((a) => a.kind === 'learn').length;
-      const batch = Math.max(4, this.app.settings.batchSize || 14);
+      const batch = Math.max(6, this.app.settings.batchSize || 16);
       const canNew = this.newQ.length > 0 && learningNew < batch;
-      const ratio = this.newQ.length ? Math.max(1, Math.floor(this.reviewQ.length / this.newQ.length)) : 1;
-      if (canNew && (!this.reviewQ.length || this.sinceNew >= ratio)) return this._make('intro', this.newQ[0], null);
-      if (this.reviewQ.length) return this._make('review', this.reviewQ[0], null);
+      const hasReview = this.reviewQ.length > 0 || this.secondaryQ.length > 0;
+      const nextReviewItem = () => {
+        if (this.reviewQ.length) {
+          let id = this.reviewQ[0];
+          if (id === this.lastId && this.reviewQ.length > 1) { this.reviewQ.push(this.reviewQ.shift()); id = this.reviewQ[0]; }
+          return this._make('review', id, null);
+        }
+        let id = this.secondaryQ[0];
+        if (id === this.lastId && this.secondaryQ.length > 1) { this.secondaryQ.push(this.secondaryQ.shift()); id = this.secondaryQ[0]; }
+        return this._make('secondary', id, null);
+      };
+      if (canNew && hasReview) {
+        // 等比交错算法：确保复习词与新词在整个学习过程中均匀穿插，不扎堆也不分离
+        const revFrac = this.initReviewTotal ? this.poppedReviews / this.initReviewTotal : 1;
+        const newFrac = this.initNewTotal ? this.poppedNews / this.initNewTotal : 1;
+        if (revFrac <= newFrac) return nextReviewItem();
+        return this._make('intro', this.newQ[0], null);
+      }
+      if (hasReview) return nextReviewItem();
       if (canNew) return this._make('intro', this.newQ[0], null);
     }
     if (this.active.length) {
@@ -306,6 +334,7 @@
       card: JSON.parse(JSON.stringify(card)),
       state: JSON.stringify({
         counter: this.counter, active: this.active, reviewQ: this.reviewQ, secondaryQ: this.secondaryQ, newQ: this.newQ, cramQ: this.cramQ,
+        initReviewTotal: this.initReviewTotal, initNewTotal: this.initNewTotal, poppedReviews: this.poppedReviews, poppedNews: this.poppedNews,
         sinceNew: this.sinceNew, lastId: this.lastId, completed: this.completed, stats: this.stats, current: this.current,
       }),
       day: today,
@@ -384,8 +413,9 @@
       }
       card.cramCount = (card.cramCount || 0) + 1;
     } else if (it.kind === 'secondary') {
-      // 科学二次学习（对已学词主动二次强化：通过 FSRS 短期/长期稳定性平滑更新，答错立即进入间隔重学）
+      // 科学二次学习：答错进入 3 步重学，模糊追加 1 轮间隔巩固，认识平滑强化稳定度
       this.secondaryQ = this.secondaryQ.filter((x) => x !== card.id);
+      this.poppedReviews++;
       elapsed = Math.max(0, today - U.dayIndex(card.last || now, this.app.settings.dayStart));
       const m = fs.next(card, G, elapsed);
       card.S = m.S; card.D = m.D; card.last = now; card.reps = (card.reps || 0) + 1;
@@ -401,8 +431,14 @@
         this.active.push({ cardId: card.id, kind: 'relearn', steps, dueAt: this.counter + FAIL_GAP, done: 0, fails: 0, extra: 0 });
         const th = this.app.settings.leechThreshold || 5;
         if (card.lapses >= th && !card.leech) { card.leech = true; out.leech = true; st.leeches.push(card.id); }
+      } else if (G === 2) {
+        // 模糊的已学词不草率放过：8 词后追加 1 轮中→英或拼写巩固
+        const step = it.qtype === 'ce' ? 'spell' : 'ce';
+        card.state = 'relearning';
+        card.pendingSteps = [step];
+        card.dueDay = today;
+        this.active.push({ cardId: card.id, kind: 'relearn', steps: [step], dueAt: this.counter + GAPS[0], done: 0, fails: 0, extra: 0 });
       } else {
-        // 已毕业复习词保留不早于明天的合理复习排期；学习中词保持原状态并标记完成本轮二次强化
         if (card.state === 'review') {
           const ivl = fs.interval(card.S);
           card.ivl = ivl;
@@ -414,6 +450,7 @@
       }
     } else if (it.kind === 'intro') {
       this.newQ = this.newQ.filter((x) => x !== card.id);
+      this.poppedNews++;
       this.sinceNew = 0;
       const m = fs.init(G);
       card.S = m.S; card.D = m.D; card.last = now; card.reps = 1; card.lapses = 0;
@@ -430,6 +467,7 @@
       }
     } else if (it.kind === 'review') {
       this.reviewQ = this.reviewQ.filter((x) => x !== card.id);
+      this.poppedReviews++;
       this.sinceNew++;
       elapsed = Math.max(0, today - U.dayIndex(card.last || now, this.app.settings.dayStart));
       const m = fs.next(card, G, elapsed);
@@ -443,9 +481,16 @@
         const steps = RELEARN_STEPS.slice();
         card.pendingSteps = steps.slice();
         card.dueDay = today;
-        this.active.push({ cardId: card.id, kind: 'relearn', steps, dueAt: this.counter + FAIL_GAP + 1, done: 0, fails: 0, extra: 0 });
+        this.active.push({ cardId: card.id, kind: 'relearn', steps, dueAt: this.counter + FAIL_GAP, done: 0, fails: 0, extra: 0 });
         const th = this.app.settings.leechThreshold || 5;
         if (card.lapses >= th && !card.leech) { card.leech = true; out.leech = true; st.leeches.push(card.id); }
+      } else if (G === 2) {
+        // 复习时感觉模糊：本轮 8 词后再追加 1 轮主动提取巩固，彻底扎牢再毕业
+        const step = it.qtype === 'ce' ? 'spell' : 'ce';
+        card.state = 'relearning';
+        card.pendingSteps = [step];
+        card.dueDay = today;
+        this.active.push({ cardId: card.id, kind: 'relearn', steps: [step], dueAt: this.counter + GAPS[0], done: 0, fails: 0, extra: 0 });
       } else { out.interval = this._graduate(card, today); out.graduated = true; }
     } else {
       // learn / relearn 会话内步骤

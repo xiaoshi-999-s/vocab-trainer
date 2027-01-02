@@ -993,6 +993,47 @@ body.in-study .app-main { padding: 0; max-width: 680px; }
 .word-row.is-blind:not(.is-peeked) .wr-meaning-inner { display: none; }
 .word-row.is-peeked { border-color: var(--ink-1); }
 
+/* 易混形近词辨析条（极简黑白） */
+.confuse-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.confuse-lbl {
+  font-weight: 700;
+  color: var(--ink-1);
+  margin-right: 2px;
+}
+.confuse-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-2);
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  transition: border-color 0.14s;
+}
+.confuse-chip:hover { border-color: var(--ink-1); color: var(--ink-1); }
+.confuse-chip b { font-family: var(--font-en); color: var(--ink-1); font-weight: 700; }
+
+.step-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
 .dock-row { display: flex; gap: 8px; }
 .dock-row .btn { flex: 1; }
 
